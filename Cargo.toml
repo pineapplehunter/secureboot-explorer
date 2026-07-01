@@ -1,0 +1,5 @@
+[workspace]
+resolver="3"
+members = ["bios-parser", "explorer",
+  "ima-parser"
+]
