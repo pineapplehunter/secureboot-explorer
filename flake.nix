@@ -18,7 +18,12 @@
       ];
 
       perSystem =
-        { pkgs, system, ... }:
+        {
+          pkgs,
+          lib,
+          system,
+          ...
+        }:
         {
           _module.args.pkgs = import inputs.nixpkgs {
             inherit system;
@@ -34,6 +39,9 @@
               rustPlatform.bindgenHook
               gtk4
               libadwaita
+              tpm2-tss
+              webkitgtk_4_1
+              nodejs
               (rust-bin.stable.latest.default.override {
                 extensions = [
                   "rust-src"
@@ -47,8 +55,12 @@
           # Use nixfmt for all nix files
           formatter = pkgs.nixfmt-tree;
 
-          # Uncomment to build any package with `nix build .#package`
-          #legacyPackages = pkgs;
+          # NixOS tests run in a VM with swtpm
+          checks = {
+            nixos-test = import ./tests/nixos-test.nix {
+              inherit pkgs lib system;
+            };
+          };
         };
     };
 }

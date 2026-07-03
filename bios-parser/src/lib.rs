@@ -187,34 +187,6 @@ pub enum BootEvent {
 
 const SPEC_ID_SIG: &[u8; 16] = b"Spec ID Event03\0";
 
-/// Parse a u16 LE.
-fn parse_u16(input: &[u8]) -> IResult<&[u8], u16> {
-    le_u16(input)
-}
-
-/// Parse a u32 LE.
-fn parse_u32(input: &[u8]) -> IResult<&[u8], u32> {
-    le_u32(input)
-}
-
-/// Parse a single byte.
-fn parse_u8(input: &[u8]) -> IResult<&[u8], u8> {
-    le_u8(input)
-}
-
-/// Parse a tpm_digest (alg_id + value) given the digest size.
-fn parse_digest(input: &[u8], digest_size: usize) -> IResult<&[u8], Digest> {
-    let (input, alg_id) = le_u16(input)?;
-    let (input, value) = take(digest_size)(input)?;
-    Ok((
-        input,
-        Digest {
-            alg_id,
-            value: value.to_vec(),
-        },
-    ))
-}
-
 /// Parse the Spec ID event payload (tcg_efi_specid_event_head).
 pub fn parse_specid_event(input: &[u8]) -> IResult<&[u8], SpecIdEvent> {
     let (input, signature) = take(16usize)(input)?;

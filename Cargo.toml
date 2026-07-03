@@ -1,5 +1,6 @@
 [workspace]
 resolver="3"
 members = ["bios-parser", "explorer",
+  "explorer-tauri",
   "ima-parser"
 ]

@@ -1,15 +1,15 @@
-# Secure boot Explorer
+# SecureBoot Toolbox
 
-It is often hard to grasp what secure boot performs on your system.
-This program will show you visually what it does and measures.
+GUI + CLI tools for parsing and exploring UEFI TPM boot logs, Linux IMA measurement files, and live TPM PCR values.
 
 ## Features
 - Shows the current secure boot status
 - Shows the TPM PCR values
-- Shows the IMA log in a easy to see list view
-- Shows the uefi event log as a easy to see list view
-- Check that the IMA log and event log match the current PCR values
+- Shows the IMA log in an easy-to-see list view
+- Shows the UEFI event log as an easy-to-see list view
+- Create TPM Attestation Keys (AK)
+- Create TPM Quote signatures over selected PCR values
+- Verify TPM Quote results against PCR values
 
 ## TODOs
-- [ ] Add feature to create a TPM measurement Quote
 - [ ] Add feature to add IMA log and file matching, especially for `init_module`, and integrity checking.
