@@ -7,10 +7,25 @@
     detail: string;
   }
 
+  interface HashResult {
+    module: string;
+    algo: string;
+    expected_digest: string;
+    computed_digest: string;
+  }
+
+  interface HashSkipped {
+    module: string;
+    reason: string;
+  }
+
   interface ModuleXref {
     measured_and_loaded: string[];
     loaded_not_measured: string[];
     measured_not_loaded: string[];
+    hash_verified: HashResult[];
+    hash_mismatched: HashResult[];
+    hash_skipped: HashSkipped[];
   }
 
   let entries = $state<Entry[]>([]);
@@ -131,6 +146,28 @@
               {xref.measured_not_loaded.join(", ")}
             {/if}
           </p>
+        </div>
+
+        <div class="border-t border-gray-600 pt-2">
+          <p class="font-semibold text-emerald-300">Hash Verification</p>
+          {#if xref.hash_verified.length > 0}
+            <p class="text-emerald-400 text-xs mt-1">
+              Verified: {xref.hash_verified.map(h => h.module).join(", ")}
+            </p>
+          {/if}
+          {#if xref.hash_mismatched.length > 0}
+            <p class="text-red-400 text-xs mt-1">
+              Mismatched: {xref.hash_mismatched.map(h => `${h.module} (expected ${h.expected_digest.slice(0,16)}..., got ${h.computed_digest.slice(0,16)}...)`).join(", ")}
+            </p>
+          {/if}
+          {#if xref.hash_skipped.length > 0}
+            <p class="text-gray-400 text-xs mt-1">
+              Skipped: {xref.hash_skipped.map(s => `${s.module} (${s.reason})`).join(", ")}
+            </p>
+          {/if}
+          {#if xref.hash_verified.length + xref.hash_mismatched.length + xref.hash_skipped.length === 0}
+            <p class="text-gray-500 text-xs mt-1">no verification data</p>
+          {/if}
         </div>
       </div>
     {/if}

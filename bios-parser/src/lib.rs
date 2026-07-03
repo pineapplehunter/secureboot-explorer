@@ -554,8 +554,13 @@ mod tests {
 
     #[test]
     fn test_parse_real_boot_log() {
-        let data = std::fs::read("/home/takata/tmp/secureboot-explorer/binary_bios_measurements")
-            .expect("real bios measurement file");
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file_path = manifest_dir.join("../binary_bios_measurements");
+        if !file_path.exists() {
+            eprintln!("skipping: binary_bios_measurements not found");
+            return;
+        }
+        let data = std::fs::read(&file_path).expect("real bios measurement file");
         let (remaining, events) = parse_boot_log(&data).expect("parse boot log");
         assert!(
             remaining.is_empty(),

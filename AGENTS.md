@@ -6,8 +6,22 @@ SecureBoot Toolbox — GUI + CLI tools for parsing and exploring UEFI TPM boot l
 
 - **bios-parser/** — nom parser for UEFI binary BIOS measurements (`/sys/kernel/security/tpm0/binary_bios_measurements`)
 - **ima-parser/** — nom parser for IMA measurement logs (`/sys/kernel/security/ima/binary_runtime_measurements`)
-- **explorer/** — GTK4 + libadwaita GUI with three tabs (UEFI Event Log, Linux IMA Log, TPM)
+- **explorer-tauri/** — Tauri v2 desktop app with Svelte 5 frontend
+  - `src/lib.rs` — app entry, Tauri builder with command handlers
+  - `src/commands.rs` — 7 Tauri commands:
+    - `load_uefi_log`, `load_ima_log` — read+parse measurement files via `sudo cat`
+    - `read_tpm_pcrs` — PCR 0–23 via `tss-esapi` on `/dev/tpmrm0`
+    - `save_ak(key_type)` — create+persist Attestation Key to `~/.local/share/secureboot-toolbox/ak.bin`
+    - `create_tpm_quote(nonce, alg, key_type)` — TPM2_Quote with HMAC auth session, saves to timestamped file
+    - `read_ek_cert` — read NV index `0x01C00002` (Endorsement Key certificate)
+    - `cross_reference_modules` — cross-reference kernel modules (`/proc/modules`) against IMA log, with hash verification
+  - `frontend/` — Svelte 5 + Tailwind CSS + Vite
+    - Vertical sidebar nav with three tabs: UEFI Event Log, Linux IMA Log, TPM
+    - Each tab has a PCR filter input
+    - TPM tab: nonce/alg/key-type inputs + Quote/Save AK/EK Cert buttons
+    - IMA tab: "Cross-Reference with Kernel Modules" button showing measured/loaded/unloaded
 - Both parsers have a `bin/` CLI using `clap` derive with `--alg` flag
+- **explorer/** (deprecated) — old GTK4 + libadwaita GUI, superseded by explorer-tauri
 
 ## Conventions
 
@@ -22,28 +36,50 @@ SecureBoot Toolbox — GUI + CLI tools for parsing and exploring UEFI TPM boot l
 - **`/dev/tpmrm0`** rather than `/dev/tpm0` (kernel resource manager avoids "device busy")
 - **`PcrSlot` bit values**: `PcrSlot::try_from(1u32 << i)` (Slot0=1, Slot1=2, Slot2=4, ...)
 - **Batch PCR reads in 8s**: `DigestList::MAX_SIZE = 8`, so `read_pcrs` iterates chunks of 8 PCRs at a time
-- **Root escalation via `sudo cat`** only, GUI stays as normal user on Wayland
-- **`pkexec` removed** — broke Wayland; `sudo -v` at startup caches credentials
-- **No split pane** — single-column flat list of `AdwActionRow` rows with boxed-list CSS
-- **No `glib::clone!` macro** — incompatible with glib 0.22; use manual `Rc::clone + downgrade/upgrade`
-- **TPM tab uses `tss-esapi`** live PCR reads, not the BIOS event log file
-- **`tss-esapi` code in nested `tpm_reader` module** to avoid method name conflicts with `gtk4::prelude::*`
-- **TPM Quote** creates an unrestricted RSA signing key on-the-fly in the Owner hierarchy, calls `TPM2_Quote`, displays attestation + signature hex in an AlertDialog
-- **Auth sessions required** for Owner hierarchy operations; `create_quote` starts an HMAC session before `CreatePrimary`
-- **`execute_with_sessions` pattern** for commands needing password authorization on session1 (Owner hierarchy)
+- **Root escalation via `sudo cat`** only, Tauri backend runs as normal user
 - **AK auto-saved** to `~/.local/share/secureboot-toolbox/ak.bin` (marshalled `Public` struct); reuses same key on next quote
 - **Quote auto-saved** to `~/.local/share/secureboot-toolbox/quote-{timestamp}.txt` (hex text format with qualifying_data, attestation, signature)
+- **Auth sessions required** for Owner hierarchy operations; HMAC session (AES-256-CFB, SHA256) started before `CreatePrimary`
+- **`tss-esapi` code isolated in `commands.rs`**; no `gtk4::prelude` conflicts since it's Tauri, not GTK
+- **Module name extraction**: kernel's `ima_module_init()` passes the actual module name (e.g. `"ext4"`) as the `event_name` for `ima-buf` entries under `critical_data` policy — no need to search `name=` in the ELF `.modinfo` section.
+- **Module hash verification**: `cross_reference_modules` precomputes hashes of `.ko` files on disk and compares against IMA log digests. Supports SHA-1, SHA-2 (224/256/384/512), and SHA-3 (256/384/512). Decompresses `.ko.xz`/`.ko.zst`/`.ko.gz` via external tools (`xz`, `zstd`, `gzip`). Modules where the `.ko` file is not found or algorithm is unsupported are reported separately.
+
+### NixOS Test VM
+
+- **`tests/nixos-test.nix`** — NixOS test via `pkgs.testers.nixosTest`
+- **SecureBoot**: `virtualisation.useSecureBoot = true` with OVMF + systemd-boot; key enrollment via `sbctl create-keys && sbctl enroll-keys`
+- **IMA**: kernel param `ima=on ima_policy=critical_data ima_template=ima-ng ima_hash=sha256`
+- **TPM**: `virtualisation.tpm.enable = true` provisions swtpm-backed TPM 2.0
+- **Verification**: SecureBoot `bootctl status`, IMA log parsed by `ima-parser`, UEFI event log parsed by `bios-parser`, PCR non-zero check (≥16/24)
+- The test builds parser crates with `buildRustPackage` (runs unit tests during build), installs them in the VM, runs CLI against real and VM-generated logs, then runs `cargo test` inside the VM
 
 ## Build
 
 ```sh
+# Tauri app (Rust backend)
+nix develop -c cargo build --manifest-path explorer-tauri/Cargo.toml
+nix develop -c cargo clippy --manifest-path explorer-tauri/Cargo.toml
+
+# Frontend (inside explorer-tauri/frontend)
+nix develop -c npm install
+nix develop -c npm run build
+
+# Full Tauri build
+nix develop -c cargo tauri build  # from explorer-tauri/
+
+# NixOS test
+nix build .#checks.x86_64-linux.nixos-test
+# or
+nix flake check
+
+# Old GTK app (deprecated)
 nix develop -c cargo build --package explorer
-nix develop -c cargo clippy --package explorer
 ```
 
-Must be inside `nix develop -c` for pkg-config / gtk4 / libadwaita / tpm2-tss headers.
+Must be inside `nix develop -c` for pkg-config / gtk4 / libadwaita / tpm2-tss / webkitgtk_4_1 headers.
 
 ## Verification
 
 - 16 tests: 5 bios-parser + 11 ima-parser, all pass
 - Real test files at `binary_bios_measurements` (52589 B) and `binary_runtime_measurements` (41549 B, 296 entries)
+- `cargo test --workspace` runs parser unit tests; `cargo test --manifest-path explorer-tauri/Cargo.toml` runs toolbox tests (sudo runner in `.cargo/config.toml` for TPM device access)

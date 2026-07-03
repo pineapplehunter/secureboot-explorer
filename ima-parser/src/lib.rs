@@ -607,9 +607,13 @@ mod tests {
 
     #[test]
     fn test_parse_real_measurements() {
-        let data =
-            std::fs::read("/home/takata/tmp/secureboot-explorer/binary_runtime_measurements")
-                .expect("real measurement file");
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file_path = manifest_dir.join("../binary_runtime_measurements");
+        if !file_path.exists() {
+            eprintln!("skipping: binary_runtime_measurements not found");
+            return;
+        }
+        let data = std::fs::read(&file_path).expect("real measurement file");
         let (remaining, entries) =
             parse_all_entries(&data, HashAlgorithm::Sha1).expect("parse real file");
         assert!(
@@ -625,10 +629,13 @@ mod tests {
 
     #[test]
     fn test_parse_real_sha256() {
-        let data = std::fs::read(
-            "/home/takata/tmp/secureboot-explorer/binary_runtime_measurements_sha256",
-        )
-        .expect("real sha256 measurement file");
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file_path = manifest_dir.join("../binary_runtime_measurements_sha256");
+        if !file_path.exists() {
+            eprintln!("skipping: binary_runtime_measurements_sha256 not found");
+            return;
+        }
+        let data = std::fs::read(&file_path).expect("real sha256 measurement file");
         let (remaining, entries) =
             parse_all_entries(&data, HashAlgorithm::Sha256).expect("parse sha256 file");
         assert!(remaining.is_empty());
@@ -637,9 +644,13 @@ mod tests {
 
     #[test]
     fn test_decode_fields_real_entry() {
-        let data =
-            std::fs::read("/home/takata/tmp/secureboot-explorer/binary_runtime_measurements")
-                .expect("real measurement file");
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file_path = manifest_dir.join("../binary_runtime_measurements");
+        if !file_path.exists() {
+            eprintln!("skipping: binary_runtime_measurements not found");
+            return;
+        }
+        let data = std::fs::read(&file_path).expect("real measurement file");
         let (_, entries) = parse_all_entries(&data, HashAlgorithm::Sha1).expect("parse");
         let fields = decode_template_data(&entries[0].template_data, "ima-ng")
             .expect("decode ima-ng fields");

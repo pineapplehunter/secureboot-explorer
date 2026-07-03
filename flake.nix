@@ -18,12 +18,7 @@
       ];
 
       perSystem =
-        {
-          pkgs,
-          lib,
-          system,
-          ...
-        }:
+        { pkgs, system, ... }:
         {
           _module.args.pkgs = import inputs.nixpkgs {
             inherit system;
@@ -42,6 +37,7 @@
               tpm2-tss
               webkitgtk_4_1
               nodejs
+              cargo-tauri
               (rust-bin.stable.latest.default.override {
                 extensions = [
                   "rust-src"
@@ -57,9 +53,7 @@
 
           # NixOS tests run in a VM with swtpm
           checks = {
-            nixos-test = import ./tests/nixos-test.nix {
-              inherit pkgs lib system;
-            };
+            nixos-test = pkgs.callPackage ./tests/nixos-test.nix { };
           };
         };
     };

@@ -1,132 +1,133 @@
 {
-  pkgs,
   lib,
-  system,
+  rustPlatform,
+  pkg-config,
+  dbus,
+  tpm2-tss,
+  webkitgtk_4_1,
+  openssl,
+  testers,
 }:
 let
-  rustPkgs = pkgs.rustPlatform;
+  workspaceRoot = ../.;
 
-  bios-parser = rustPkgs.buildRustPackage {
-    pname = "bios-parser";
-    version = "0.1.0";
-    src = lib.cleanSourceWith {
-      src = ../.;
-      filter =
-        path: type:
-        let
-          baseName = baseNameOf path;
-        in
-        !(
-          baseName == "target"
-          || baseName == ".git"
-          || baseName == ".direnv"
-          || baseName == ".envrc"
-          || lib.hasPrefix "result" baseName
-          || baseName == "explorer"
-          || baseName == "explorer-tauri"
-          || baseName == "tests"
-          || baseName == "flake.nix"
-          || baseName == "flake.lock"
-          || baseName == "AGENTS.md"
-          || baseName == "README.md"
-          || baseName == ".cargo"
-        );
-      name = "bios-parser-src";
-    };
-    cargoLock.lockFile = ../Cargo.lock;
-    cargoBuildFlags = "-p bios-parser";
-    doCheck = true;
-    checkFlags = [ "--test-threads=1" ];
+  # All workspace members + test data files.
+  src = lib.fileset.toSource {
+    root = workspaceRoot;
+    fileset = lib.fileset.unions [
+      ../Cargo.toml
+      ../Cargo.lock
+      ../bios-parser
+      ../ima-parser
+      ../explorer-tauri
+      ../binary_bios_measurements
+      ../binary_runtime_measurements
+      ../binary_runtime_measurements_sha1
+      ../binary_runtime_measurements_sha256
+    ];
   };
 
-  ima-parser = rustPkgs.buildRustPackage {
-    pname = "ima-parser";
+  secureboot-toolbox = rustPlatform.buildRustPackage {
+    pname = "secureboot-toolbox";
     version = "0.1.0";
-    src = lib.cleanSourceWith {
-      src = ../.;
-      filter =
-        path: type:
-        let
-          baseName = baseNameOf path;
-        in
-        !(
-          baseName == "target"
-          || baseName == ".git"
-          || baseName == ".direnv"
-          || baseName == ".envrc"
-          || lib.hasPrefix "result" baseName
-          || baseName == "explorer"
-          || baseName == "explorer-tauri"
-          || baseName == "tests"
-          || baseName == "flake.nix"
-          || baseName == "flake.lock"
-          || baseName == "AGENTS.md"
-          || baseName == "README.md"
-          || baseName == ".cargo"
-        );
-      name = "ima-parser-src";
-    };
+    inherit src;
     cargoLock.lockFile = ../Cargo.lock;
-    cargoBuildFlags = "-p ima-parser";
+    cargoBuildFlags = "--workspace";
     doCheck = true;
     checkFlags = [ "--test-threads=1" ];
-  };
-
-  projectSrc = builtins.path {
-    path = ../.;
-    name = "secureboot-toolbox-src";
-    filter =
-      path: type:
-      let
-        baseName = baseNameOf path;
-      in
-      !(
-        baseName == "target"
-        || baseName == ".git"
-        || baseName == ".direnv"
-        || baseName == ".envrc"
-        || lib.hasPrefix "result" baseName
-        || baseName == "explorer-tauri"
-        || baseName == "explorer"
-      );
+    nativeBuildInputs = [ pkg-config ];
+    buildInputs = [
+      dbus
+      dbus.dev
+      tpm2-tss
+      webkitgtk_4_1
+      openssl
+    ];
+    installPhase = "true";
+    postCheck = ''
+      mkdir -p $out/libexec
+      for f in target/release/deps/secureboot_toolbox_lib-*; do
+        if [ -x "$f" ]; then
+          cp "$f" "$out/libexec/secureboot-toolbox-test-runner"
+          break
+        fi
+      done
+    '';
   };
 in
-pkgs.testers.nixosTest {
+testers.nixosTest {
   name = "secureboot-toolbox";
-  nodes.machine = { pkgs, lib, ... }: {
-    virtualisation = {
-      useBootLoader = true;
-      useEFIBoot = true;
-      useSecureBoot = true;
-      tpm.enable = true;
+  nodes.machine =
+    {
+      pkgs,
+      config,
+      lib,
+      ...
+    }:
+    {
+      virtualisation = {
+        useBootLoader = true;
+        useEFIBoot = true;
+        useSecureBoot = true;
+        tpm.enable = true;
+      };
+
+      boot = {
+        loader.systemd-boot.enable = true;
+        loader.efi.canTouchEfiVariables = true;
+        initrd.availableKernelModules = [ "tpm_tis" ];
+        initrd.systemd.enable = true;
+        initrd.systemd.tpm2.enable = true;
+        kernelPatches = [
+          {
+            name = "ima";
+            patch = null;
+            structuredExtraConfig = with lib.kernel; {
+              IMA = yes;
+              IMA_APPRAISE = yes;
+              IMA_APPRAISE_BOOTPARAM = yes;
+              IMA_DEFAULT_HASH_SHA256 = yes;
+              IMA_KEXEC = yes;
+              IMA_LSM_RULES = yes;
+              IMA_MEASURE_ASYMMETRIC_KEYS = yes;
+              IMA_NG_TEMPLATE = yes;
+              IMA_QUEUE_EARLY_BOOT_KEYS = yes;
+              IMA_READ_POLICY = yes;
+              IMA_WRITE_POLICY = yes;
+            };
+          }
+        ];
+        kernelParams = [ "ima_policy=critical_data" ];
+      };
+
+      security = {
+        tpm2.enable = true;
+        lsm = [ "ima" ];
+      };
+
+      systemd.additionalUpstreamSystemUnits = lib.optionals config.systemd.tpm2.enable [
+        "systemd-pcrfs-root.service"
+        "systemd-pcrfs@.service"
+        "systemd-pcrmachine.service"
+        "systemd-pcrphase-initrd.service"
+        "systemd-pcrphase-sysinit.service"
+        "systemd-pcrphase.service"
+      ];
+
+      environment.systemPackages = with pkgs; [
+        secureboot-toolbox
+        ima-evm-utils
+        sbctl
+        swtpm
+        tpm2-tools
+        tpm2-tss
+        openssl
+        pkg-config
+        xz
+        zstd
+        gzip
+      ];
     };
-
-    boot.loader.systemd-boot.enable = true;
-    boot.loader.efi.canTouchEfiVariables = true;
-    boot.initrd.availableKernelModules = [ "tpm_tis" ];
-
-    boot.kernelParams = [
-      "ima=on"
-      "ima_policy=critical_data"
-      "ima_template=ima-ng"
-      "ima_hash=sha256"
-    ];
-
-    environment.systemPackages = with pkgs; [
-      bios-parser
-      ima-parser
-      ima-evm-utils
-      sbctl
-      swtpm
-      tpm2-tss
-      openssl
-      cargo
-      rustc
-      pkg-config
-    ];
-
-    system.stateVersion = "24.11";
-  };
   testScript = ''
     start_all()
     machine.wait_for_unit("multi-user.target")
@@ -140,7 +141,7 @@ pkgs.testers.nixosTest {
     machine.succeed("sbctl sign /boot/EFI/BOOT/BOOTX64.EFI")
     machine.succeed("sbctl sign /boot/EFI/nixos/*.efi")
 
-    machine.crash()
+    machine.shutdown()
     machine.start()
 
     # SecureBoot must be active after reboot with enrolled keys
@@ -151,7 +152,10 @@ pkgs.testers.nixosTest {
     assert "ima_policy=critical_data" in machine.succeed("cat /proc/cmdline")
 
     # TPM device must be present
-    machine.succeed("cat /sys/class/tpm/tpm0/pcrs")
+    machine.succeed("test -e /dev/tpmrm0 -o -e /dev/tpm0")
+
+    # securityfs is where the kernel exposes the IMA measurement log.
+    machine.succeed("mountpoint -q /sys/kernel/security || mount -t securityfs securityfs /sys/kernel/security")
 
     # IMA log must exist and have entries
     machine.succeed("test -s /sys/kernel/security/ima/binary_runtime_measurements")
@@ -189,25 +193,21 @@ pkgs.testers.nixosTest {
     assert "type=" in bios_output, "UEFI entries missing event type"
 
     # TPM PCR values must be non-zero (boot extended them)
-    pcr_values = machine.succeed("cat /sys/class/tpm/tpm0/pcrs")
+    pcr_values = machine.succeed("tpm2_pcrread sha256:0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23")
     non_zero = 0
     for line in pcr_values.strip().split("\n"):
-        if line and ":" in line:
-            hex_val = line.split(":")[1].strip().replace(" ", "")
-            if hex_val != "00" * 32 and hex_val != "0" * 32:
+        value = line.strip()
+        if value.startswith("0x"):
+            hex_val = value[2:].strip().lower()
+            if hex_val != "00" * 32 and hex_val != "0" * 64:
                 non_zero += 1
     assert non_zero >= 16, f"Only {non_zero}/24 PCRs have non-zero values; expected >= 16"
 
-    # === Build and run all cargo unit tests ===
-    machine.succeed("cp -r ${projectSrc} /build")
-    machine.succeed("chmod -R +w /build")
-    machine.succeed("rm -f /build/.cargo/config.toml")
-    machine.succeed("rm -rf /build/target")
-
-    # Parser unit tests
-    machine.succeed("cd /build && cargo test -p bios-parser -p ima-parser -- --test-threads=1")
-
-    # tss-esapi tests against swtpm
-    machine.succeed("cd /build && TCTI=swtpm: cargo test -p secureboot-toolbox --lib -- --test-threads=1 2>&1; true")
+    # === Run toolbox tests that need real files ===
+    # The test runner is compiled during the Nix build (with conditions skipping
+    # when /proc/modules and IMA log are absent) and installed at
+    # $out/libexec/secureboot-toolbox-test-runner.
+    machine.succeed("${secureboot-toolbox}/libexec/secureboot-toolbox-test-runner test_cross_reference_modules_real --test-threads=1")
+    machine.succeed("${secureboot-toolbox}/libexec/secureboot-toolbox-test-runner test_hash_verification_real --test-threads=1")
   '';
 }

@@ -15,6 +15,23 @@ pub struct ModuleXref {
     pub measured_and_loaded: Vec<String>,
     pub loaded_not_measured: Vec<String>,
     pub measured_not_loaded: Vec<String>,
+    pub hash_verified: Vec<HashResult>,
+    pub hash_mismatched: Vec<HashResult>,
+    pub hash_skipped: Vec<HashSkipped>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HashResult {
+    pub module: String,
+    pub algo: String,
+    pub expected_digest: String,
+    pub computed_digest: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HashSkipped {
+    pub module: String,
+    pub reason: String,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
