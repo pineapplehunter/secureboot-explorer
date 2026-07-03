@@ -7,10 +7,20 @@
     detail: string;
   }
 
+  interface ModuleXref {
+    measured_and_loaded: string[];
+    loaded_not_measured: string[];
+    measured_not_loaded: string[];
+  }
+
   let entries = $state<Entry[]>([]);
   let loading = $state(true);
   let error = $state("");
   let filter = $state("");
+
+  let xref = $state<ModuleXref | null>(null);
+  let xrefLoading = $state(false);
+  let xrefError = $state("");
 
   onMount(async () => {
     try {
@@ -35,6 +45,19 @@
         })
       : entries
   );
+
+  async function doXref() {
+    xrefLoading = true;
+    xref = null;
+    xrefError = "";
+    try {
+      xref = await invoke("cross_reference_modules");
+    } catch (e) {
+      xrefError = String(e);
+    } finally {
+      xrefLoading = false;
+    }
+  }
 </script>
 
 <div class="flex flex-col h-full">
@@ -58,6 +81,58 @@
           <p class="text-xs text-gray-400 mt-1 whitespace-pre-wrap">{entry.detail}</p>
         </div>
       {/each}
+    {/if}
+  </div>
+
+  <div class="border-t border-gray-700 p-3 bg-gray-800/80">
+    <button
+      onclick={doXref}
+      disabled={xrefLoading}
+      class="w-full py-2 rounded font-medium transition-colors
+        {xrefLoading
+          ? 'bg-purple-800 text-purple-300 cursor-not-allowed'
+          : 'bg-purple-700 hover:bg-purple-600 text-white'}"
+    >
+      {xrefLoading ? "Cross-referencing..." : "Cross-Reference with Kernel Modules"}
+    </button>
+
+    {#if xrefError}
+      <p class="text-sm text-red-400 mt-2">{xrefError}</p>
+    {/if}
+
+    {#if xref}
+      <div class="mt-3 space-y-2 text-sm">
+        <div>
+          <p class="font-semibold text-green-400">Measured & Loaded ({xref.measured_and_loaded.length})</p>
+          <p class="text-gray-300 text-xs">
+            {#if xref.measured_and_loaded.length === 0}
+              <span class="text-gray-500">none</span>
+            {:else}
+              {xref.measured_and_loaded.join(", ")}
+            {/if}
+          </p>
+        </div>
+        <div>
+          <p class="font-semibold text-red-400">Loaded but Not Measured ({xref.loaded_not_measured.length})</p>
+          <p class="text-gray-300 text-xs">
+            {#if xref.loaded_not_measured.length === 0}
+              <span class="text-gray-500">none</span>
+            {:else}
+              {xref.loaded_not_measured.join(", ")}
+            {/if}
+          </p>
+        </div>
+        <div>
+          <p class="font-semibold text-yellow-400">Measured but Not Loaded ({xref.measured_not_loaded.length})</p>
+          <p class="text-gray-300 text-xs">
+            {#if xref.measured_not_loaded.length === 0}
+              <span class="text-gray-500">none</span>
+            {:else}
+              {xref.measured_not_loaded.join(", ")}
+            {/if}
+          </p>
+        </div>
+      </div>
     {/if}
   </div>
 </div>
