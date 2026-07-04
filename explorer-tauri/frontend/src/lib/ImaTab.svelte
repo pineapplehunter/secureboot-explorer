@@ -36,6 +36,7 @@
   let xref = $state<ModuleXref | null>(null);
   let xrefLoading = $state(false);
   let xrefError = $state("");
+  let copyStatus = $state("");
 
   onMount(async () => {
     try {
@@ -63,8 +64,8 @@
 
   async function doXref() {
     xrefLoading = true;
-    xref = null;
     xrefError = "";
+    copyStatus = "";
     try {
       xref = await invoke("cross_reference_modules");
     } catch (e) {
@@ -73,6 +74,19 @@
       xrefLoading = false;
     }
   }
+
+  async function copyXrefJson() {
+    if (!xref) return;
+
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(xref, null, 2));
+      copyStatus = "Copied JSON to clipboard.";
+    } catch (e) {
+      copyStatus = `Copy failed: ${String(e)}`;
+    }
+  }
+
+  let xrefJson = $derived(xref ? JSON.stringify(xref, null, 2) : "");
 </script>
 
 <div class="flex flex-col h-full">
@@ -99,7 +113,17 @@
     {/if}
   </div>
 
-  <div class="border-t border-gray-700 p-3 bg-gray-800/80">
+  <div class="relative border-t border-gray-700 p-3 bg-gray-800/80" aria-busy={xrefLoading}>
+    {#if xrefLoading}
+      <div class="absolute inset-0 z-10 flex items-center justify-center bg-gray-950/70 backdrop-blur-sm">
+        <div class="rounded-lg border border-purple-500/30 bg-gray-900 px-4 py-3 shadow-xl shadow-black/30">
+          <div class="mx-auto h-9 w-9 animate-spin rounded-full border-4 border-purple-400 border-t-transparent"></div>
+          <p class="mt-3 text-sm font-medium text-purple-100">Calculating module hashes...</p>
+          <p class="mt-1 text-xs text-gray-400">Reusing cached results when possible.</p>
+        </div>
+      </div>
+    {/if}
+
     <button
       onclick={doXref}
       disabled={xrefLoading}
@@ -167,6 +191,27 @@
           {/if}
           {#if xref.hash_verified.length + xref.hash_mismatched.length + xref.hash_skipped.length === 0}
             <p class="text-gray-500 text-xs mt-1">no verification data</p>
+          {/if}
+        </div>
+
+        <div class="border-t border-gray-600 pt-2">
+          <div class="flex items-center justify-between gap-2">
+            <p class="font-semibold text-sky-300">Raw JSON</p>
+            <button
+              onclick={copyXrefJson}
+              class="rounded bg-sky-700 px-3 py-1 text-xs font-medium text-white hover:bg-sky-600"
+            >
+              Copy JSON
+            </button>
+          </div>
+          <textarea
+            readonly
+            rows="12"
+            class="mt-2 w-full rounded border border-gray-600 bg-gray-950 p-2 font-mono text-xs text-gray-200"
+            value={xrefJson}
+          ></textarea>
+          {#if copyStatus}
+            <p class="mt-1 text-xs text-gray-400">{copyStatus}</p>
           {/if}
         </div>
       </div>

@@ -1,4 +1,7 @@
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{Mutex, OnceLock},
+};
 
 use bios_parser::parse_boot_log;
 use ima_parser::{decode_template_data, parse_all_entries, skip_kexec_header};
@@ -26,6 +29,28 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[derive(Clone)]
+struct ModuleXrefCacheEntry {
+    fingerprint: String,
+    result: ModuleXref,
+}
+
+static MODULE_XREF_CACHE: OnceLock<Mutex<Option<ModuleXrefCacheEntry>>> = OnceLock::new();
+
+fn module_xref_cache() -> &'static Mutex<Option<ModuleXrefCacheEntry>> {
+    MODULE_XREF_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn xref_fingerprint(proc_modules: &str, ima_data: &[u8]) -> String {
+    use sha2::Digest;
+
+    let mut h = sha2::Sha256::new();
+    h.update(proc_modules.as_bytes());
+    h.update([0]);
+    h.update(ima_data);
+    hex(&h.finalize())
+}
+
 fn data_dir() -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
     let mut dir = std::path::PathBuf::from(home);
@@ -34,25 +59,7 @@ fn data_dir() -> std::path::PathBuf {
 }
 
 fn read_measurement_file(path: &str) -> Result<Vec<u8>, String> {
-    match std::fs::read(path) {
-        Ok(data) => return Ok(data),
-        Err(e) => {
-            if e.kind() != std::io::ErrorKind::PermissionDenied {
-                return Err(format!("read error: {e}"));
-            }
-        }
-    }
-    let output = std::process::Command::new("sudo")
-        .arg("cat")
-        .arg(path)
-        .output()
-        .map_err(|e| format!("sudo failed: {e}"))?;
-    if output.status.success() {
-        Ok(output.stdout)
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(format!("sudo cat failed: {stderr}"))
-    }
+    std::fs::read(path).map_err(|e| format!("read error: {e}"))
 }
 
 #[tauri::command]
@@ -83,6 +90,24 @@ pub fn load_uefi_log() -> Result<Vec<Entry>, String> {
 
 fn detect_ima_hash_algorithm() -> ima_parser::HashAlgorithm {
     use std::str::FromStr;
+    for path in [
+        "/sys/kernel/security/integrity/ima/binary_runtime_measurements",
+        "/sys/kernel/security/integrity/ima/ascii_runtime_measurements",
+        "/sys/kernel/security/ima/binary_runtime_measurements",
+        "/sys/kernel/security/ima/ascii_runtime_measurements",
+    ] {
+        if let Ok(target) = std::fs::read_link(path) {
+            if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
+                if let Some(algo_name) = name.rsplit('_').next() {
+                    if let Ok(algo) = FromStr::from_str(algo_name) {
+                        tracing::info!(path, target = %target.display(), algo = %algo, "detected IMA hash algorithm from symlink");
+                        return algo;
+                    }
+                }
+            }
+        }
+    }
+
     let ascii_path = "/sys/kernel/security/integrity/ima/ascii_runtime_measurements";
     let content = match std::fs::read_to_string(ascii_path) {
         Ok(c) => c,
@@ -98,7 +123,7 @@ fn detect_ima_hash_algorithm() -> ima_parser::HashAlgorithm {
         return ima_parser::HashAlgorithm::Sha256;
     }
     let algo_from_field = fields[3].split(':').next().unwrap_or("sha256");
-    let algo = match std::str::FromStr::from_str(algo_from_field) {
+    let algo = match FromStr::from_str(algo_from_field) {
         Ok(a) => a,
         Err(_) => {
             // ima-ngv2 uses format "ima-ng:<algo>:..."
@@ -106,21 +131,62 @@ fn detect_ima_hash_algorithm() -> ima_parser::HashAlgorithm {
                 .split_once(':')
                 .and_then(|(_, rest)| rest.split(':').next())
                 .unwrap_or("sha256");
-            std::str::FromStr::from_str(algo_name).unwrap_or(ima_parser::HashAlgorithm::Sha256)
+            FromStr::from_str(algo_name).unwrap_or(ima_parser::HashAlgorithm::Sha256)
         }
     };
     algo
 }
 
+fn parse_ima_entries(
+    data: &[u8],
+) -> Result<(ima_parser::HashAlgorithm, Vec<ima_parser::MeasurementEntry>), String> {
+    let (rest, _header_info) = skip_kexec_header(data).map_err(|e| format!("kexec header: {e}"))?;
+
+    let mut candidates = Vec::new();
+    let detected = detect_ima_hash_algorithm();
+    candidates.push(detected);
+    for &name in ima_parser::HashAlgorithm::ALL {
+        if let Ok(algo) = name.parse::<ima_parser::HashAlgorithm>() {
+            if !candidates.contains(&algo) {
+                candidates.push(algo);
+            }
+        }
+    }
+
+    let mut last_err = None;
+    for algo in candidates {
+        match parse_all_entries(rest, algo) {
+            Ok((remaining, entries)) if !entries.is_empty() => {
+                tracing::info!(%algo, count = entries.len(), remaining = remaining.len(), "parsed IMA entries");
+                return Ok((algo, entries));
+            }
+            Ok((remaining, entries)) => {
+                last_err = Some(format!(
+                    "algo {algo} produced {} entries with {} bytes remaining",
+                    entries.len(),
+                    remaining.len()
+                ));
+            }
+            Err(e) => {
+                last_err = Some(format!("algo {algo} parse error: {e}"));
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| "no IMA algorithms produced entries".to_string()))
+}
+
+const IMA_BINARY_MEASUREMENT_PATH: &str =
+    "/sys/kernel/security/integrity/ima/binary_runtime_measurements";
+
+#[tracing::instrument(skip_all)]
 #[tauri::command]
 pub fn load_ima_log() -> Result<Vec<Entry>, String> {
-    let path = "/sys/kernel/security/ima/binary_runtime_measurements";
+    let path = IMA_BINARY_MEASUREMENT_PATH;
     let data = read_measurement_file(path)?;
-    let algo = detect_ima_hash_algorithm();
-    let (rest, _header_info) =
-        skip_kexec_header(&data).map_err(|e| format!("kexec header: {e}"))?;
-    let (_remaining, parsed) =
-        parse_all_entries(rest, algo).map_err(|e| format!("IMA parse: {e}"))?;
+    tracing::info!(path, bytes = data.len(), "read IMA log");
+    let (algo, parsed) = parse_ima_entries(&data)?;
+    tracing::info!(%algo, count = parsed.len(), "using IMA hash algorithm");
     let entries: Vec<Entry> = parsed
         .iter()
         .map(|e| {
@@ -144,6 +210,10 @@ pub fn load_ima_log() -> Result<Vec<Entry>, String> {
             Entry { label, detail }
         })
         .collect();
+    tracing::info!(count = entries.len(), "parsed IMA entries");
+    if entries.is_empty() {
+        tracing::warn!(path, "IMA log parsed to zero entries");
+    }
     Ok(entries)
 }
 
@@ -425,16 +495,13 @@ pub fn read_ek_cert() -> Result<String, String> {
 }
 
 struct ModuleMeasurement {
-    name: String,
+    event_name: String,
     algo: String,
     digest: Vec<u8>,
 }
 
 fn extract_ima_module_measurements(data: &[u8]) -> Result<Vec<ModuleMeasurement>, String> {
-    let algo = detect_ima_hash_algorithm();
-    let (rest, _header_info) = skip_kexec_header(data).map_err(|e| format!("kexec header: {e}"))?;
-    let (_remaining, entries) =
-        parse_all_entries(rest, algo).map_err(|e| format!("IMA parse: {e}"))?;
+    let (_algo, entries) = parse_ima_entries(data)?;
 
     let mut results = Vec::new();
     for entry in &entries {
@@ -450,22 +517,38 @@ fn extract_ima_module_measurements(data: &[u8]) -> Result<Vec<ModuleMeasurement>
             ima_parser::ParsedField::EventName(n) => n.clone(),
             _ => continue,
         };
+        if event_name != "init_module" {
+            continue;
+        }
         let (algo_name, digest_bytes) = match &fields[0].parsed {
             ima_parser::ParsedField::DigestWithAlgo { algo, digest } => {
                 (algo.clone(), digest.clone())
             }
+            ima_parser::ParsedField::DigestWithTypeAndAlgo { algo, digest, .. } => {
+                (algo.clone(), digest.clone())
+            }
             _ => ("unknown".into(), Vec::new()),
         };
+        if digest_bytes.is_empty() || fields.len() < 3 {
+            continue;
+        }
+        let module_hash = match &fields[2].parsed {
+            ima_parser::ParsedField::RawHex(data) => data.clone(),
+            _ => continue,
+        };
+        if module_hash.is_empty() {
+            continue;
+        }
         if results
             .iter()
-            .any(|m: &ModuleMeasurement| m.name == event_name)
+            .any(|m: &ModuleMeasurement| m.algo == algo_name && m.digest == module_hash)
         {
             continue;
         }
         results.push(ModuleMeasurement {
-            name: event_name,
+            event_name,
             algo: algo_name,
-            digest: digest_bytes,
+            digest: module_hash,
         });
     }
     Ok(results)
@@ -517,20 +600,22 @@ fn find_file_recursive(dir: &Path, modname: &str) -> Result<std::path::PathBuf, 
     Err(())
 }
 
-fn read_decompressed(path: &Path) -> Result<Vec<u8>, String> {
+fn read_module_hash_candidates(path: &Path, algo_name: &str) -> Result<Vec<Vec<u8>>, String> {
     let raw = std::fs::read(path).map_err(|e| format!("read {:?}: {e}", path))?;
     let name = path.to_string_lossy();
-    if name.ends_with(".xz") {
+    let mut candidates = vec![compute_hash(&raw, algo_name)?];
+
+    let decompressed = if name.ends_with(".xz") {
         let child = std::process::Command::new("xz")
             .args(["-d", "-c"])
             .arg(path)
             .output()
             .map_err(|e| format!("xz -d -c: {e}"))?;
         if !child.status.success() {
-            let msg = String::from_utf8_lossy(&child.stderr);
-            return Err(format!("xz decompress failed: {msg}"));
+            None
+        } else {
+            Some(child.stdout)
         }
-        Ok(child.stdout)
     } else if name.ends_with(".zst") {
         let child = std::process::Command::new("zstd")
             .args(["-d", "-c"])
@@ -538,10 +623,10 @@ fn read_decompressed(path: &Path) -> Result<Vec<u8>, String> {
             .output()
             .map_err(|e| format!("zstd -d -c: {e}"))?;
         if !child.status.success() {
-            let msg = String::from_utf8_lossy(&child.stderr);
-            return Err(format!("zstd decompress failed: {msg}"));
+            None
+        } else {
+            Some(child.stdout)
         }
-        Ok(child.stdout)
     } else if name.ends_with(".gz") {
         let child = std::process::Command::new("gzip")
             .args(["-d", "-c"])
@@ -549,13 +634,22 @@ fn read_decompressed(path: &Path) -> Result<Vec<u8>, String> {
             .output()
             .map_err(|e| format!("gzip -d -c: {e}"))?;
         if !child.status.success() {
-            let msg = String::from_utf8_lossy(&child.stderr);
-            return Err(format!("gzip decompress failed: {msg}"));
+            None
+        } else {
+            Some(child.stdout)
         }
-        Ok(child.stdout)
     } else {
-        Ok(raw)
+        None
+    };
+
+    if let Some(bytes) = decompressed {
+        let decompressed_hash = compute_hash(&bytes, algo_name)?;
+        if decompressed_hash != candidates[0] {
+            candidates.push(decompressed_hash);
+        }
     }
+
+    Ok(candidates)
 }
 
 fn compute_hash(data: &[u8], algo_name: &str) -> Result<Vec<u8>, String> {
@@ -614,28 +708,15 @@ fn compute_hash(data: &[u8], algo_name: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-fn verify_module_hash(m: &ModuleMeasurement) -> Result<bool, String> {
-    let path = find_module_file(&m.name)?;
-    let data = read_decompressed(&path)?;
-    let computed = compute_hash(&data, &m.algo)?;
-    Ok(computed == m.digest)
-}
-
-#[tauri::command]
-pub fn cross_reference_modules() -> Result<ModuleXref, String> {
-    let proc_modules =
-        std::fs::read_to_string("/proc/modules").map_err(|e| format!("read /proc/modules: {e}"))?;
-    let loaded: Vec<String> = proc_modules
-        .lines()
-        .filter_map(|line| line.split_whitespace().next())
-        .map(|s| s.to_string())
-        .collect();
-
-    let ima_data = std::fs::read("/sys/kernel/security/ima/binary_runtime_measurements")
-        .map_err(|e| format!("read IMA log: {e}"))?;
-    let measurements = extract_ima_module_measurements(&ima_data)?;
-
-    let measured: Vec<String> = measurements.iter().map(|m| m.name.clone()).collect();
+fn reconcile_module_cross_reference(
+    loaded: &[String],
+    module_hashes: &std::collections::HashMap<String, Result<Vec<Vec<u8>>, String>>,
+    measurements: &[ModuleMeasurement],
+    algo: &str,
+) -> ModuleXref {
+    let measurement_digests: std::collections::HashSet<Vec<u8>> =
+        measurements.iter().map(|m| m.digest.clone()).collect();
+    let mut matched_digests: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
 
     let mut measured_and_loaded = Vec::new();
     let mut loaded_not_measured = Vec::new();
@@ -644,42 +725,46 @@ pub fn cross_reference_modules() -> Result<ModuleXref, String> {
     let mut hash_mismatched = Vec::new();
     let mut hash_skipped = Vec::new();
 
-    for m in &measurements {
-        if loaded.contains(&m.name) {
-            measured_and_loaded.push(m.name.clone());
-            match verify_module_hash(m) {
-                Ok(true) => hash_verified.push(HashResult {
-                    module: m.name.clone(),
-                    algo: m.algo.clone(),
-                    expected_digest: hex(&m.digest),
-                    computed_digest: hex(&m.digest),
-                }),
-                Ok(false) => {
-                    let path = find_module_file(&m.name).ok();
-                    let computed = path.as_ref().and_then(|p| {
-                        read_decompressed(p)
-                            .ok()
-                            .and_then(|d| compute_hash(&d, &m.algo).ok())
+    for module_name in loaded {
+        match module_hashes.get(module_name) {
+            Some(Ok(computed_candidates)) => {
+                if let Some(computed) = computed_candidates
+                    .iter()
+                    .find(|candidate| measurement_digests.contains(*candidate))
+                {
+                    measured_and_loaded.push(module_name.clone());
+                    matched_digests.insert(computed.clone());
+                    hash_verified.push(HashResult {
+                        module: module_name.clone(),
+                        algo: algo.to_string(),
+                        expected_digest: hex(computed),
+                        computed_digest: hex(computed),
                     });
+                } else {
+                    loaded_not_measured.push(module_name.clone());
+                    let computed = computed_candidates.first().cloned().unwrap_or_default();
                     hash_mismatched.push(HashResult {
-                        module: m.name.clone(),
-                        algo: m.algo.clone(),
-                        expected_digest: hex(&m.digest),
-                        computed_digest: computed.map(|d| hex(&d)).unwrap_or_else(|| "N/A".into()),
+                        module: module_name.clone(),
+                        algo: algo.to_string(),
+                        expected_digest: "not found in IMA log".into(),
+                        computed_digest: hex(&computed),
                     });
                 }
-                Err(reason) => hash_skipped.push(HashSkipped {
-                    module: m.name.clone(),
-                    reason,
-                }),
             }
-        } else {
-            measured_not_loaded.push(m.name.clone());
+            Some(Err(reason)) => hash_skipped.push(HashSkipped {
+                module: module_name.clone(),
+                reason: reason.clone(),
+            }),
+            None => hash_skipped.push(HashSkipped {
+                module: module_name.clone(),
+                reason: "module hash not computed".into(),
+            }),
         }
     }
-    for l in &loaded {
-        if !measured.contains(l) {
-            loaded_not_measured.push(l.clone());
+
+    for m in measurements {
+        if !matched_digests.contains(&m.digest) {
+            measured_not_loaded.push(format!("{}:{}", m.event_name, hex(&m.digest)));
         }
     }
 
@@ -690,23 +775,106 @@ pub fn cross_reference_modules() -> Result<ModuleXref, String> {
     hash_mismatched.sort_by(|a, b| a.module.cmp(&b.module));
     hash_skipped.sort_by(|a, b| a.module.cmp(&b.module));
 
-    Ok(ModuleXref {
+    ModuleXref {
         measured_and_loaded,
         loaded_not_measured,
         measured_not_loaded,
         hash_verified,
         hash_mismatched,
         hash_skipped,
-    })
+    }
+}
+
+#[tracing::instrument(skip_all)]
+pub fn cross_reference_modules_blocking() -> Result<ModuleXref, String> {
+    let proc_modules =
+        std::fs::read_to_string("/proc/modules").map_err(|e| format!("read /proc/modules: {e}"))?;
+    let ima_data =
+        std::fs::read(IMA_BINARY_MEASUREMENT_PATH).map_err(|e| format!("read IMA log: {e}"))?;
+
+    let fingerprint = xref_fingerprint(&proc_modules, &ima_data);
+    if let Some(cached) = module_xref_cache()
+        .lock()
+        .map_err(|e| format!("module xref cache lock: {e}"))?
+        .as_ref()
+        .filter(|entry| entry.fingerprint == fingerprint)
+        .cloned()
+    {
+        tracing::info!("using cached cross-reference result");
+        return Ok(cached.result);
+    }
+
+    let loaded: Vec<String> = proc_modules
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(|s| s.to_string())
+        .collect();
+
+    let measurements = extract_ima_module_measurements(&ima_data)?;
+
+    let algo = measurements
+        .first()
+        .map(|m| m.algo.clone())
+        .unwrap_or_else(|| detect_ima_hash_algorithm().to_string());
+    let mut module_hashes: std::collections::HashMap<String, Result<Vec<Vec<u8>>, String>> =
+        std::collections::HashMap::new();
+
+    for module_name in &loaded {
+        let result = find_module_file(module_name)
+            .and_then(|path| read_module_hash_candidates(&path, &algo));
+        module_hashes.insert(module_name.clone(), result);
+    }
+
+    let result = reconcile_module_cross_reference(&loaded, &module_hashes, &measurements, &algo);
+
+    *module_xref_cache()
+        .lock()
+        .map_err(|e| format!("module xref cache lock: {e}"))? = Some(ModuleXrefCacheEntry {
+        fingerprint,
+        result: result.clone(),
+    });
+
+    Ok(result)
+}
+
+#[tracing::instrument(skip_all)]
+#[tauri::command]
+pub async fn cross_reference_modules() -> Result<ModuleXref, String> {
+    tauri::async_runtime::spawn_blocking(cross_reference_modules_blocking)
+        .await
+        .map_err(|e| format!("cross-reference task failed: {e}"))?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn build_ima_buf_entry(outer_digest: &[u8], digest_field: &[u8], buf_field: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&10u32.to_le_bytes());
+        buf.extend_from_slice(outer_digest);
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.extend_from_slice(b"ima-buf");
+
+        let dng_content = b"sha256:\0";
+        let nng_content = b"init_module\0";
+        let mut tdata = Vec::new();
+        tdata.extend_from_slice(&((dng_content.len() + digest_field.len()) as u32).to_le_bytes());
+        tdata.extend_from_slice(dng_content);
+        tdata.extend_from_slice(digest_field);
+        tdata.extend_from_slice(&(nng_content.len() as u32).to_le_bytes());
+        tdata.extend_from_slice(nng_content);
+        tdata.extend_from_slice(&(buf_field.len() as u32).to_le_bytes());
+        tdata.extend_from_slice(buf_field);
+
+        buf.extend_from_slice(&(tdata.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&tdata);
+        buf
+    }
+
     #[test]
     fn test_extract_ima_module_measurements_real_file() {
-        let path = std::path::Path::new("/sys/kernel/security/ima/binary_runtime_measurements");
+        let path = std::path::Path::new(IMA_BINARY_MEASUREMENT_PATH);
         if !path.exists() {
             eprintln!("skipping: IMA log not found");
             return;
@@ -718,13 +886,59 @@ mod tests {
             "expected at least one module measurement in IMA log"
         );
         for m in &measurements {
-            assert!(!m.name.is_empty(), "module name should not be empty");
+            assert_eq!(
+                m.event_name, "init_module",
+                "expected module init measurement event"
+            );
             assert!(
                 !m.digest.is_empty(),
                 "digest should not be empty for {}",
-                m.name
+                m.event_name
             );
         }
+    }
+
+    #[test]
+    fn test_extract_ima_module_measurements_uses_inner_digest() {
+        let outer_digest = [0x22u8; 32];
+        let dng_digest = [0x11u8; 32];
+        let buf_digest = [0x33u8; 32];
+        let entry = build_ima_buf_entry(&outer_digest, &dng_digest, &buf_digest);
+
+        let parsed = parse_all_entries(&entry, ima_parser::HashAlgorithm::Sha256)
+            .expect("parse synthetic entry")
+            .1;
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].digest, outer_digest);
+
+        let measurements = extract_ima_module_measurements(&entry).unwrap();
+        assert_eq!(measurements.len(), 1);
+        assert_eq!(measurements[0].event_name, "init_module");
+        assert_eq!(measurements[0].digest, buf_digest);
+        assert_ne!(measurements[0].digest, parsed[0].digest);
+    }
+
+    #[test]
+    fn test_reconcile_module_cross_reference_matches_measurement_digest() {
+        let measurements = vec![ModuleMeasurement {
+            event_name: "init_module".into(),
+            algo: "sha256".into(),
+            digest: vec![0x11u8; 32],
+        }];
+        let mut module_hashes = std::collections::HashMap::new();
+        module_hashes.insert("ext4".to_string(), Ok(vec![vec![0x11u8; 32]]));
+
+        let result = reconcile_module_cross_reference(
+            &["ext4".to_string()],
+            &module_hashes,
+            &measurements,
+            "sha256",
+        );
+
+        assert_eq!(result.measured_and_loaded, vec!["ext4"]);
+        assert!(result.loaded_not_measured.is_empty());
+        assert!(result.measured_not_loaded.is_empty());
+        assert_eq!(result.hash_verified.len(), 1);
     }
 
     #[test]
@@ -733,11 +947,11 @@ mod tests {
             eprintln!("skipping: /proc/modules not found");
             return;
         }
-        if !std::path::Path::new("/sys/kernel/security/ima/binary_runtime_measurements").exists() {
+        if !std::path::Path::new(IMA_BINARY_MEASUREMENT_PATH).exists() {
             eprintln!("skipping: IMA log not found");
             return;
         }
-        let result = cross_reference_modules().unwrap();
+        let result = cross_reference_modules_blocking().unwrap();
         // At least some modules should have verified hashes (precomputed from .ko files)
         assert!(
             !result.hash_verified.is_empty(),
@@ -754,11 +968,11 @@ mod tests {
             eprintln!("skipping: /proc/modules not found");
             return;
         }
-        if !std::path::Path::new("/sys/kernel/security/ima/binary_runtime_measurements").exists() {
+        if !std::path::Path::new(IMA_BINARY_MEASUREMENT_PATH).exists() {
             eprintln!("skipping: IMA log not found");
             return;
         }
-        let result = cross_reference_modules().unwrap();
+        let result = cross_reference_modules_blocking().unwrap();
         assert!(
             !result.measured_and_loaded.is_empty(),
             "expected at least one module in measured_and_loaded, got: loaded_not_measured={:?}, measured_and_loaded={:?}",

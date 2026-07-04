@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use tracing_subscriber::EnvFilter;
 
 mod commands;
 
@@ -36,6 +37,13 @@ pub struct HashSkipped {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_target(false)
+        .with_thread_names(true)
+        .try_init();
+
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             commands::load_uefi_log,

@@ -10,7 +10,7 @@ GUI + CLI tools for parsing and exploring UEFI TPM boot logs, Linux IMA measurem
 - Create TPM Attestation Keys (AK)
 - Create TPM Quote signatures over selected PCR values
 - Read Endorsement Key (EK) Certificate from TPM
-- Cross-reference kernel modules against IMA `init_module` measurements
+- Cross-reference kernel modules against IMA `init_module` measurements by hashing compressed `.ko.xz`/`.ko.zst`/`.ko.gz` modules
 - NixOS test VM with SecureBoot + IMA + swtpm for integration testing
 
 ## Build

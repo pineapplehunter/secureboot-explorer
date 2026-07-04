@@ -19,6 +19,9 @@
 
       perSystem =
         { pkgs, system, ... }:
+        let
+          workspacePackages = pkgs.callPackage ./nix/packages.nix { };
+        in
         {
           _module.args.pkgs = import inputs.nixpkgs {
             inherit system;
@@ -51,9 +54,23 @@
           # Use nixfmt for all nix files
           formatter = pkgs.nixfmt-tree;
 
+          packages = {
+            bios-parser = workspacePackages.biosParser;
+            ima-parser = workspacePackages.imaParser;
+            explorer-tauri = workspacePackages.explorerTauri;
+            secureboot-toolbox = workspacePackages.securebootToolbox;
+          };
+
           # NixOS tests run in a VM with swtpm
           checks = {
-            nixos-test = pkgs.callPackage ./tests/nixos-test.nix { };
+            nixos-test = pkgs.callPackage ./tests/nixos-test.nix {
+              inherit (workspacePackages)
+                biosParser
+                imaParser
+                explorerTauri
+                securebootToolbox
+                ;
+            };
           };
         };
     };
