@@ -19,12 +19,23 @@
     reason: string;
   }
 
+  interface ModuleHashCandidates {
+    module: string;
+    algo: string;
+    computed_digests: string[];
+    computed_candidates: {
+      digest: string;
+      source: string;
+      path: string;
+    }[];
+  }
+
   interface ModuleXref {
     measured_and_loaded: string[];
     loaded_not_measured: string[];
     measured_not_loaded: string[];
     hash_verified: HashResult[];
-    hash_mismatched: HashResult[];
+    loaded_not_in_ima_log: ModuleHashCandidates[];
     hash_skipped: HashSkipped[];
   }
 
@@ -86,6 +97,12 @@
     }
   }
 
+  function previewList(items: string[], limit = 8): string {
+    if (items.length === 0) return "none";
+    const shown = items.slice(0, limit).join(", ");
+    return items.length > limit ? `${shown}, +${items.length - limit} more` : shown;
+  }
+
   let xrefJson = $derived(xref ? JSON.stringify(xref, null, 2) : "");
 </script>
 
@@ -96,7 +113,7 @@
     bind:value={filter}
     class="m-3 p-2 bg-gray-800 border border-gray-600 rounded text-gray-100 placeholder-gray-500"
   />
-  <div class="flex-1 overflow-y-auto px-3 pb-3">
+  <div class="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
     {#if loading}
       <p class="text-gray-400 text-center mt-8">Loading...</p>
     {:else if error}
@@ -113,7 +130,7 @@
     {/if}
   </div>
 
-  <div class="relative border-t border-gray-700 p-3 bg-gray-800/80" aria-busy={xrefLoading}>
+  <div class="relative max-h-[38vh] shrink-0 overflow-y-auto border-t border-gray-700 bg-gray-800/95 p-3" aria-busy={xrefLoading}>
     {#if xrefLoading}
       <div class="absolute inset-0 z-10 flex items-center justify-center bg-gray-950/70 backdrop-blur-sm">
         <div class="rounded-lg border border-purple-500/30 bg-gray-900 px-4 py-3 shadow-xl shadow-black/30">
@@ -141,62 +158,44 @@
 
     {#if xref}
       <div class="mt-3 space-y-2 text-sm">
-        <div>
-          <p class="font-semibold text-green-400">Measured & Loaded ({xref.measured_and_loaded.length})</p>
-          <p class="text-gray-300 text-xs">
-            {#if xref.measured_and_loaded.length === 0}
-              <span class="text-gray-500">none</span>
-            {:else}
-              {xref.measured_and_loaded.join(", ")}
-            {/if}
-          </p>
-        </div>
-        <div>
-          <p class="font-semibold text-red-400">Loaded but Not Measured ({xref.loaded_not_measured.length})</p>
-          <p class="text-gray-300 text-xs">
-            {#if xref.loaded_not_measured.length === 0}
-              <span class="text-gray-500">none</span>
-            {:else}
-              {xref.loaded_not_measured.join(", ")}
-            {/if}
-          </p>
-        </div>
-        <div>
-          <p class="font-semibold text-yellow-400">Measured but Not Loaded ({xref.measured_not_loaded.length})</p>
-          <p class="text-gray-300 text-xs">
-            {#if xref.measured_not_loaded.length === 0}
-              <span class="text-gray-500">none</span>
-            {:else}
-              {xref.measured_not_loaded.join(", ")}
-            {/if}
-          </p>
+        <div class="grid grid-cols-3 gap-2 text-center">
+          <div class="rounded border border-green-700/50 bg-green-950/30 p-2">
+            <p class="text-lg font-semibold text-green-300">{xref.measured_and_loaded.length}</p>
+            <p class="text-xs text-green-100">Measured & Loaded</p>
+          </div>
+          <div class="rounded border border-red-700/50 bg-red-950/30 p-2">
+            <p class="text-lg font-semibold text-red-300">{xref.loaded_not_measured.length}</p>
+            <p class="text-xs text-red-100">Not in IMA Log</p>
+          </div>
+          <div class="rounded border border-yellow-700/50 bg-yellow-950/30 p-2">
+            <p class="text-lg font-semibold text-yellow-300">{xref.measured_not_loaded.length}</p>
+            <p class="text-xs text-yellow-100">Not Loaded</p>
+          </div>
         </div>
 
-        <div class="border-t border-gray-600 pt-2">
-          <p class="font-semibold text-emerald-300">Hash Verification</p>
-          {#if xref.hash_verified.length > 0}
-            <p class="text-emerald-400 text-xs mt-1">
-              Verified: {xref.hash_verified.map(h => h.module).join(", ")}
-            </p>
-          {/if}
-          {#if xref.hash_mismatched.length > 0}
-            <p class="text-red-400 text-xs mt-1">
-              Mismatched: {xref.hash_mismatched.map(h => `${h.module} (expected ${h.expected_digest.slice(0,16)}..., got ${h.computed_digest.slice(0,16)}...)`).join(", ")}
-            </p>
-          {/if}
-          {#if xref.hash_skipped.length > 0}
-            <p class="text-gray-400 text-xs mt-1">
-              Skipped: {xref.hash_skipped.map(s => `${s.module} (${s.reason})`).join(", ")}
-            </p>
-          {/if}
-          {#if xref.hash_verified.length + xref.hash_mismatched.length + xref.hash_skipped.length === 0}
-            <p class="text-gray-500 text-xs mt-1">no verification data</p>
-          {/if}
-        </div>
+        <details class="rounded border border-gray-700 bg-gray-900/70 p-2">
+          <summary class="cursor-pointer text-xs font-semibold text-gray-200">Module Lists</summary>
+          <div class="mt-2 max-h-36 space-y-2 overflow-y-auto pr-1 text-xs text-gray-300">
+            <p><span class="font-semibold text-green-300">Measured & Loaded:</span> {previewList(xref.measured_and_loaded)}</p>
+            <p><span class="font-semibold text-red-300">Loaded but Not in IMA Log:</span> {previewList(xref.loaded_not_measured)}</p>
+            <p><span class="font-semibold text-yellow-300">Measured but Not Loaded:</span> {previewList(xref.measured_not_loaded)}</p>
+          </div>
+        </details>
 
-        <div class="border-t border-gray-600 pt-2">
-          <div class="flex items-center justify-between gap-2">
-            <p class="font-semibold text-sky-300">Raw JSON</p>
+        <details class="rounded border border-gray-700 bg-gray-900/70 p-2">
+          <summary class="cursor-pointer text-xs font-semibold text-emerald-200">Hash Verification</summary>
+          <div class="mt-2 max-h-36 space-y-2 overflow-y-auto pr-1 text-xs">
+            <p class="text-emerald-400">Verified: {previewList(xref.hash_verified.map(h => h.module))}</p>
+            <p class="text-red-400">
+              Not in IMA log: {previewList(xref.loaded_not_in_ima_log.map(h => `${h.module} (${h.computed_digests.map(d => `${d.slice(0,16)}...`).join(" / ")})`), 4)}
+            </p>
+            <p class="text-gray-400">Skipped: {previewList(xref.hash_skipped.map(s => `${s.module} (${s.reason})`), 4)}</p>
+          </div>
+        </details>
+
+        <details class="rounded border border-gray-700 bg-gray-900/70 p-2">
+          <summary class="cursor-pointer text-xs font-semibold text-sky-200">Raw JSON</summary>
+          <div class="mt-2 flex items-center justify-end">
             <button
               onclick={copyXrefJson}
               class="rounded bg-sky-700 px-3 py-1 text-xs font-medium text-white hover:bg-sky-600"
@@ -206,14 +205,14 @@
           </div>
           <textarea
             readonly
-            rows="12"
+            rows="5"
             class="mt-2 w-full rounded border border-gray-600 bg-gray-950 p-2 font-mono text-xs text-gray-200"
             value={xrefJson}
           ></textarea>
           {#if copyStatus}
             <p class="mt-1 text-xs text-gray-400">{copyStatus}</p>
           {/if}
-        </div>
+        </details>
       </div>
     {/if}
   </div>

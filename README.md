@@ -26,6 +26,17 @@ cd explorer-tauri/frontend && nix develop -c npm install && nix develop -c npm r
 nix build .#checks.x86_64-linux.nixos-test
 ```
 
+## IMA Module Cross-Reference
+
+The IMA tab compares currently loaded modules from `/proc/modules` with IMA `ima-buf` `init_module` measurements. The raw JSON uses these buckets:
+
+- `measured_and_loaded`: loaded module hash was found in the IMA `init_module` measurements.
+- `measured_not_loaded`: IMA measured a module hash that maps to a module file, but that module is not currently loaded.
+- `loaded_not_in_ima_log`: module is currently loaded and was found on disk, but none of its computed candidate hashes were found in the IMA `init_module` measurements.
+- `hash_skipped`: module hash could not be computed.
+
+With `ima_policy=critical_data`, IMA records the `init_module` syscall buffer path. The separate `MODULE_CHECK` hook used by file-descriptor module loads (`finit_module`) requires a policy such as `ima_policy=tcb` or an equivalent custom IMA policy. The app includes both raw compressed module hashes and decompressed module hashes in `computed_candidates` to make this auditable.
+
 ## Project Structure
 
 - `bios-parser/` — nom parser for UEFI binary BIOS event logs

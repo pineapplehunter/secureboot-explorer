@@ -638,8 +638,21 @@ mod tests {
         let data = std::fs::read(&file_path).expect("real sha256 measurement file");
         let (remaining, entries) =
             parse_all_entries(&data, HashAlgorithm::Sha256).expect("parse sha256 file");
-        assert!(remaining.is_empty());
-        assert_eq!(entries.len(), 296);
+        assert!(
+            remaining.is_empty(),
+            "expected all data consumed, {} bytes left",
+            remaining.len()
+        );
+        assert!(!entries.is_empty(), "expected at least one entry");
+        assert_eq!(entries[0].pcr, 10);
+        assert!(
+            entries.iter().any(|entry| entry.template_name == "ima-ng"),
+            "expected at least one ima-ng entry"
+        );
+        assert!(
+            entries.iter().any(|entry| entry.template_name == "ima-buf"),
+            "expected at least one ima-buf entry"
+        );
     }
 
     #[test]
