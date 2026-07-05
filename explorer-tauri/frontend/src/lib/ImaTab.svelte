@@ -31,6 +31,10 @@
   }
 
   interface ModuleXref {
+    loaded_module_count: number;
+    checked_loaded_count: number;
+    skipped_loaded_count: number;
+    measurement_count: number;
     measured_and_loaded: string[];
     loaded_not_measured: string[];
     measured_not_loaded: string[];
@@ -122,8 +126,8 @@
       <p class="text-gray-500 text-center mt-8">No entries</p>
     {:else}
       {#each filtered as entry, i}
-        <div class="bg-gray-800 rounded p-3 mb-2 border border-gray-700">
-          <p class="text-sm font-medium text-blue-300">{i} - {entry.label}</p>
+        <div class="rounded p-3 mb-2 border {entry.label.includes('module') ? 'border-purple-700 bg-purple-950/20' : 'border-gray-700 bg-gray-800'}">
+          <p class="text-sm font-medium {entry.label.includes('module') ? 'text-purple-200' : 'text-blue-300'}">{i} - {entry.label}</p>
           <p class="text-xs text-gray-400 mt-1 whitespace-pre-wrap">{entry.detail}</p>
         </div>
       {/each}
@@ -158,6 +162,14 @@
 
     {#if xref}
       <div class="mt-3 space-y-2 text-sm">
+        <div class="rounded border border-purple-700/50 bg-purple-950/30 p-2 text-xs text-purple-100">
+          Checked {xref.checked_loaded_count} of {xref.loaded_module_count} loaded modules against {xref.measurement_count} module measurements.
+          {#if xref.skipped_loaded_count > 0}
+            <span class="text-yellow-200">Skipped {xref.skipped_loaded_count}; open Hash Verification for reasons.</span>
+          {:else}
+            <span class="text-green-200">No loaded modules were skipped.</span>
+          {/if}
+        </div>
         <div class="grid grid-cols-3 gap-2 text-center">
           <div class="rounded border border-green-700/50 bg-green-950/30 p-2">
             <p class="text-lg font-semibold text-green-300">{xref.measured_and_loaded.length}</p>
@@ -175,10 +187,43 @@
 
         <details class="rounded border border-gray-700 bg-gray-900/70 p-2">
           <summary class="cursor-pointer text-xs font-semibold text-gray-200">Module Lists</summary>
-          <div class="mt-2 max-h-36 space-y-2 overflow-y-auto pr-1 text-xs text-gray-300">
-            <p><span class="font-semibold text-green-300">Measured & Loaded:</span> {previewList(xref.measured_and_loaded)}</p>
-            <p><span class="font-semibold text-red-300">Loaded but Not in IMA Log:</span> {previewList(xref.loaded_not_measured)}</p>
-            <p><span class="font-semibold text-yellow-300">Measured but Not Loaded:</span> {previewList(xref.measured_not_loaded)}</p>
+          <div class="mt-2 grid gap-2 text-xs md:grid-cols-3">
+            <div class="rounded bg-gray-950/70 p-2">
+              <p class="mb-1 font-semibold text-green-300">Measured & Loaded</p>
+              <div class="max-h-40 space-y-1 overflow-y-auto pr-1 text-gray-300">
+                {#if xref.measured_and_loaded.length === 0}
+                  <p class="text-gray-500">none</p>
+                {:else}
+                  {#each xref.measured_and_loaded as module}
+                    <p class="rounded bg-green-950/30 px-2 py-1">{module}</p>
+                  {/each}
+                {/if}
+              </div>
+            </div>
+            <div class="rounded bg-gray-950/70 p-2">
+              <p class="mb-1 font-semibold text-red-300">Loaded but Not in IMA Log</p>
+              <div class="max-h-40 space-y-1 overflow-y-auto pr-1 text-gray-300">
+                {#if xref.loaded_not_measured.length === 0}
+                  <p class="text-gray-500">none</p>
+                {:else}
+                  {#each xref.loaded_not_measured as module}
+                    <p class="rounded bg-red-950/30 px-2 py-1">{module}</p>
+                  {/each}
+                {/if}
+              </div>
+            </div>
+            <div class="rounded bg-gray-950/70 p-2">
+              <p class="mb-1 font-semibold text-yellow-300">Measured but Not Loaded</p>
+              <div class="max-h-40 space-y-1 overflow-y-auto pr-1 text-gray-300">
+                {#if xref.measured_not_loaded.length === 0}
+                  <p class="text-gray-500">none</p>
+                {:else}
+                  {#each xref.measured_not_loaded as module}
+                    <p class="rounded bg-yellow-950/30 px-2 py-1 break-all">{module}</p>
+                  {/each}
+                {/if}
+              </div>
+            </div>
           </div>
         </details>
 

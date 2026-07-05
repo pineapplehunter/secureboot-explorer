@@ -14,8 +14,8 @@ use tss_esapi::interface_types::ecc::EccCurve;
 use tss_esapi::interface_types::key_bits::RsaKeyBits;
 use tss_esapi::interface_types::resource_handles::{Hierarchy, NvAuth};
 use tss_esapi::structures::{
-    Data, HashScheme, PcrSelectionListBuilder, PcrSlot, Public, RsaExponent, RsaScheme,
-    SignatureScheme, SymmetricDefinition,
+    Attest, AttestInfo, Data, Digest, HashScheme, PcrSelectionListBuilder, PcrSlot, Public,
+    RsaExponent, RsaScheme, Signature, SignatureScheme, SymmetricDefinition,
 };
 use tss_esapi::tcti_ldr::{DeviceConfig, TctiNameConf};
 use tss_esapi::traits::{Marshall, UnMarshall};
@@ -34,6 +34,31 @@ struct ModuleHashCandidateBytes {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
+    let hex_str = s
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ':')
+        .collect::<String>();
+    if !hex_str.len().is_multiple_of(2) {
+        return Err("hex input must have even length".into());
+    }
+    (0..hex_str.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex_str[i..i + 2], 16))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("invalid hex: {e}"))
+}
+
+fn hash_for_tpm_alg(data: &[u8], algo: HashingAlgorithm) -> Result<Vec<u8>, String> {
+    match algo {
+        HashingAlgorithm::Sha1 => compute_hash(data, "sha1"),
+        HashingAlgorithm::Sha256 => compute_hash(data, "sha256"),
+        HashingAlgorithm::Sha384 => compute_hash(data, "sha384"),
+        HashingAlgorithm::Sha512 => compute_hash(data, "sha512"),
+        other => Err(format!("unsupported quote signature hash algorithm: {other:?}")),
+    }
 }
 
 #[derive(Clone)]
@@ -183,23 +208,56 @@ fn parse_ima_entries(
     Err(last_err.unwrap_or_else(|| "no IMA algorithms produced entries".to_string()))
 }
 
+#[cfg(test)]
 const IMA_BINARY_MEASUREMENT_PATH: &str =
     "/sys/kernel/security/integrity/ima/binary_runtime_measurements";
+const IMA_BINARY_MEASUREMENT_PATHS: &[&str] = &[
+    "/sys/kernel/security/integrity/ima/binary_runtime_measurements",
+    "/sys/kernel/security/ima/binary_runtime_measurements",
+];
+
+fn read_ima_measurement_data() -> Result<(String, Vec<u8>), String> {
+    let mut errors = Vec::new();
+    for path in IMA_BINARY_MEASUREMENT_PATHS {
+        match std::fs::read(path) {
+            Ok(data) => return Ok(((*path).to_string(), data)),
+            Err(e) => errors.push(format!("{path}: {e}")),
+        }
+    }
+    Err(format!("read IMA log failed: {}", errors.join("; ")))
+}
 
 #[tracing::instrument(skip_all)]
 #[tauri::command]
 pub fn load_ima_log() -> Result<Vec<Entry>, String> {
-    let path = IMA_BINARY_MEASUREMENT_PATH;
-    let data = read_measurement_file(path)?;
+    let (path, data) = read_ima_measurement_data()?;
     tracing::info!(path, bytes = data.len(), "read IMA log");
     let (algo, parsed) = parse_ima_entries(&data)?;
     tracing::info!(%algo, count = parsed.len(), "using IMA hash algorithm");
     let entries: Vec<Entry> = parsed
         .iter()
         .map(|e| {
-            let label = format!("PCR={} {}", e.pcr, e.template_name);
-            let fields = decode_template_data(&e.template_data, &e.template_name)
-                .ok()
+            let decoded_fields = decode_template_data(&e.template_data, &e.template_name).ok();
+            let event_name = decoded_fields.as_ref().and_then(|fields| {
+                fields.iter().find_map(|field| match &field.parsed {
+                    ima_parser::ParsedField::EventName(name) => Some(name.as_str()),
+                    _ => None,
+                })
+            });
+            let module_name = event_name
+                .filter(|name| is_module_file(Path::new(name)))
+                .and_then(|name| module_name_from_path(Path::new(name)));
+            let label = match (&module_name, event_name) {
+                (Some(module), Some(path)) => {
+                    format!("PCR={} {} module={} file={}", e.pcr, e.template_name, module, path)
+                }
+                (None, Some("init_module")) => {
+                    format!("PCR={} {} module-load buffer", e.pcr, e.template_name)
+                }
+                _ => format!("PCR={} {}", e.pcr, e.template_name),
+            };
+            let mut fields = decoded_fields
+                .as_ref()
                 .map(|f| {
                     f.iter()
                         .map(|tf| format!("    {}\n", tf.parsed))
@@ -207,6 +265,9 @@ pub fn load_ima_log() -> Result<Vec<Entry>, String> {
                         .join("")
                 })
                 .unwrap_or_default();
+            if let Some(module) = module_name {
+                fields.push_str(&format!("    related module: {module}\n"));
+            }
             let detail = format!(
                 "PCR={:2}  template={:<8}  digest={}\n{}",
                 e.pcr,
@@ -484,6 +545,91 @@ pub fn create_tpm_quote(nonce: String, alg: String, key_type: String) -> Result<
     Ok(format!("{display}\n\nSaved to: {}", quote_path.display()))
 }
 
+fn quote_field<'a>(quote_text: &'a str, name: &str) -> Option<&'a str> {
+    quote_text.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim().eq_ignore_ascii_case(name) {
+            Some(value.trim())
+        } else {
+            None
+        }
+    })
+}
+
+fn signature_hash_algorithm(signature: &Signature) -> Result<HashingAlgorithm, String> {
+    match signature {
+        Signature::RsaSsa(sig) | Signature::RsaPss(sig) => Ok(sig.hashing_algorithm()),
+        Signature::EcDsa(sig)
+        | Signature::EcDaa(sig)
+        | Signature::Sm2(sig)
+        | Signature::EcSchnorr(sig) => Ok(sig.hashing_algorithm()),
+        Signature::Hmac(_) => Err("HMAC quote signatures are not supported".into()),
+        Signature::Null => Err("quote has null signature".into()),
+    }
+}
+
+#[tauri::command]
+pub fn verify_tpm_quote(quote_text: String, expected_nonce: String) -> Result<String, String> {
+    let qualifying_data = quote_field(&quote_text, "qualifying_data")
+        .ok_or_else(|| "quote text is missing qualifying_data".to_string())
+        .and_then(decode_hex)?;
+    let attestation_bytes = quote_field(&quote_text, "attestation")
+        .ok_or_else(|| "quote text is missing attestation".to_string())
+        .and_then(decode_hex)?;
+    let signature_bytes = quote_field(&quote_text, "signature")
+        .ok_or_else(|| "quote text is missing signature".to_string())
+        .and_then(decode_hex)?;
+
+    if !expected_nonce.trim().is_empty() {
+        let expected = decode_hex(&expected_nonce)?;
+        if expected != qualifying_data {
+            return Err(format!(
+                "nonce mismatch: expected {}, quote has {}",
+                hex(&expected),
+                hex(&qualifying_data)
+            ));
+        }
+    }
+
+    let attest = Attest::unmarshall(&attestation_bytes).map_err(|e| format!("unmarshall attest: {e}"))?;
+    if attest.extra_data().value() != &qualifying_data[..] {
+        return Err(format!(
+            "attestation extraData mismatch: qualifying_data={}, extraData={}",
+            hex(&qualifying_data),
+            hex(attest.extra_data().value())
+        ));
+    }
+
+    let quote_info = match attest.attested() {
+        AttestInfo::Quote { info } => info,
+        other => return Err(format!("attestation is not a quote: {other:?}")),
+    };
+
+    let signature = Signature::unmarshall(&signature_bytes).map_err(|e| format!("unmarshall signature: {e}"))?;
+    let sig_hash_alg = signature_hash_algorithm(&signature)?;
+    let digest = Digest::try_from(hash_for_tpm_alg(&attestation_bytes, sig_hash_alg)?)
+        .map_err(|e| format!("build attestation digest: {e}"))?;
+
+    let ak_path = data_dir().join("ak.bin");
+    let ak_data = std::fs::read(&ak_path).map_err(|e| format!("read AK public {}: {e}", ak_path.display()))?;
+    let ak_public = Public::unmarshall(&ak_data).map_err(|e| format!("unmarshall AK public: {e}"))?;
+    let mut context = make_context()?;
+    let key_handle = context
+        .load_external_public(ak_public, Hierarchy::Owner)
+        .map_err(|e| format!("load AK public: {e}"))?;
+    context
+        .verify_signature(key_handle, digest, signature)
+        .map_err(|e| format!("verify signature: {e}"))?;
+
+    Ok(format!(
+        "Quote verified\nNonce: {}\nSignature hash: {:?}\nPCR digest: {}\nPCR selection: {:?}",
+        hex(&qualifying_data),
+        sig_hash_alg,
+        hex(quote_info.pcr_digest().value()),
+        quote_info.pcr_selection()
+    ))
+}
+
 #[tauri::command]
 pub fn read_ek_cert() -> Result<String, String> {
     use std::str::FromStr;
@@ -654,6 +800,8 @@ fn collect_module_hashes(
     let search_dirs = [
         format!("/lib/modules/{release}"),
         format!("/run/current-system/kernel-modules/lib/modules/{release}"),
+        format!("/run/booted-system/kernel-modules/lib/modules/{release}"),
+        format!("/nix/var/nix/profiles/system/kernel-modules/lib/modules/{release}"),
     ];
 
     let mut module_hashes = std::collections::HashMap::new();
@@ -883,6 +1031,10 @@ fn reconcile_module_cross_reference(
     hash_skipped.sort_by(|a, b| a.module.cmp(&b.module));
 
     ModuleXref {
+        loaded_module_count: loaded.len(),
+        checked_loaded_count: measured_and_loaded.len() + loaded_not_measured.len(),
+        skipped_loaded_count: hash_skipped.len(),
+        measurement_count: measurements.len(),
         measured_and_loaded,
         loaded_not_measured,
         measured_not_loaded,
@@ -894,15 +1046,20 @@ fn reconcile_module_cross_reference(
 
 #[tracing::instrument(skip_all)]
 pub fn cross_reference_modules_blocking() -> Result<ModuleXref, String> {
-    cross_reference_modules_from_path(IMA_BINARY_MEASUREMENT_PATH)
+    let (_path, ima_data) = read_ima_measurement_data()?;
+    cross_reference_modules_from_data(&ima_data)
 }
 
 pub fn cross_reference_modules_from_path(ima_path: &str) -> Result<ModuleXref, String> {
+    let ima_data = std::fs::read(ima_path).map_err(|e| format!("read IMA log: {e}"))?;
+    cross_reference_modules_from_data(&ima_data)
+}
+
+fn cross_reference_modules_from_data(ima_data: &[u8]) -> Result<ModuleXref, String> {
     let proc_modules =
         std::fs::read_to_string("/proc/modules").map_err(|e| format!("read /proc/modules: {e}"))?;
-    let ima_data = std::fs::read(ima_path).map_err(|e| format!("read IMA log: {e}"))?;
 
-    let fingerprint = xref_fingerprint(&proc_modules, &ima_data);
+    let fingerprint = xref_fingerprint(&proc_modules, ima_data);
     if let Some(cached) = module_xref_cache()
         .lock()
         .map_err(|e| format!("module xref cache lock: {e}"))?
@@ -920,7 +1077,7 @@ pub fn cross_reference_modules_from_path(ima_path: &str) -> Result<ModuleXref, S
         .map(|s| s.to_string())
         .collect();
 
-    let measurements = extract_ima_module_measurements(&ima_data)?;
+    let measurements = extract_ima_module_measurements(ima_data)?;
 
     let algo = measurements
         .first()
@@ -1085,6 +1242,56 @@ mod tests {
         assert!(result.loaded_not_measured.is_empty());
         assert!(result.measured_not_loaded.is_empty());
         assert_eq!(result.hash_verified.len(), 1);
+        assert_eq!(result.loaded_module_count, 1);
+        assert_eq!(result.checked_loaded_count, 1);
+        assert_eq!(result.skipped_loaded_count, 0);
+        assert_eq!(result.measurement_count, 1);
+    }
+
+    #[test]
+    fn test_reconcile_module_cross_reference_counts_all_loaded_modules() {
+        let measurements = vec![ModuleMeasurement {
+            event_name: "init_module".into(),
+            algo: "sha256".into(),
+            digest: vec![0x11u8; 32],
+        }];
+        let mut module_hashes = std::collections::HashMap::new();
+        module_hashes.insert(
+            "measured".to_string(),
+            Ok(vec![ModuleHashCandidateBytes {
+                digest: vec![0x11u8; 32],
+                source: "file".into(),
+                path: "/modules/measured.ko".into(),
+            }]),
+        );
+        module_hashes.insert(
+            "unmeasured".to_string(),
+            Ok(vec![ModuleHashCandidateBytes {
+                digest: vec![0x22u8; 32],
+                source: "file".into(),
+                path: "/modules/unmeasured.ko".into(),
+            }]),
+        );
+
+        let result = reconcile_module_cross_reference(
+            &[
+                "measured".to_string(),
+                "unmeasured".to_string(),
+                "missing".to_string(),
+            ],
+            &module_hashes,
+            &measurements,
+            "sha256",
+        );
+
+        assert_eq!(result.loaded_module_count, 3);
+        assert_eq!(result.checked_loaded_count, 2);
+        assert_eq!(result.skipped_loaded_count, 1);
+        assert_eq!(result.measurement_count, 1);
+        assert_eq!(
+            result.checked_loaded_count + result.skipped_loaded_count,
+            result.loaded_module_count
+        );
     }
 
     #[test]

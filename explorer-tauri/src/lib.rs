@@ -13,6 +13,10 @@ pub struct Entry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModuleXref {
+    pub loaded_module_count: usize,
+    pub checked_loaded_count: usize,
+    pub skipped_loaded_count: usize,
+    pub measurement_count: usize,
     pub measured_and_loaded: Vec<String>,
     pub loaded_not_measured: Vec<String>,
     pub measured_not_loaded: Vec<String>,
@@ -67,6 +71,7 @@ pub fn run() {
             commands::read_tpm_pcrs,
             commands::save_ak,
             commands::create_tpm_quote,
+            commands::verify_tpm_quote,
             commands::read_ek_cert,
         ])
         .run(tauri::generate_context!())

@@ -24,6 +24,11 @@
   let ekResult = $state("");
   let ekError = $state("");
   let ekLoading = $state(false);
+  let verifyQuoteText = $state("");
+  let verifyNonce = $state("");
+  let verifyResult = $state("");
+  let verifyError = $state("");
+  let verifyLoading = $state(false);
 
   const algs = ["sha256", "sha1", "sha384", "sha512", "sm3_256"];
   const keyTypes = ["rsa2048", "rsa3072", "rsa4096", "ecc256", "ecc384", "ecc521"];
@@ -94,6 +99,22 @@
       ekLoading = false;
     }
   }
+
+  async function doVerifyQuote() {
+    verifyLoading = true;
+    verifyResult = "";
+    verifyError = "";
+    try {
+      verifyResult = await invoke("verify_tpm_quote", {
+        quoteText: verifyQuoteText,
+        expectedNonce: verifyNonce,
+      });
+    } catch (e) {
+      verifyError = String(e);
+    } finally {
+      verifyLoading = false;
+    }
+  }
 </script>
 
 <div class="flex flex-col h-full">
@@ -103,7 +124,7 @@
     bind:value={filter}
     class="m-3 p-2 bg-gray-800 border border-gray-600 rounded text-gray-100 placeholder-gray-500"
   />
-  <div class="flex-1 overflow-y-auto px-3 pb-3">
+  <div class="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
     {#if loading}
       <p class="text-gray-400 text-center mt-8">Loading...</p>
     {:else if error}
@@ -120,7 +141,7 @@
     {/if}
   </div>
 
-  <div class="border-t border-gray-700 p-3 space-y-2 bg-gray-800/80">
+  <div class="max-h-[45vh] shrink-0 overflow-y-auto border-t border-gray-700 bg-gray-800/90 p-3 space-y-2">
     <input
       type="text"
       placeholder="Nonce (hex, 16 bytes)"
@@ -151,7 +172,7 @@
       {quoteLoading ? "Generating Quote..." : "Create TPM Quote"}
     </button>
     {#if quoteResult}
-      <pre class="text-xs text-green-400 bg-gray-900 rounded p-2 overflow-x-auto">{quoteResult}</pre>
+      <pre class="max-h-32 overflow-auto text-xs text-green-400 bg-gray-900 rounded p-2">{quoteResult}</pre>
     {/if}
     {#if quoteError}
       <p class="text-sm text-red-400">{quoteError}</p>
@@ -185,10 +206,44 @@
       {ekLoading ? "Reading EK Cert..." : "Read EK Certificate"}
     </button>
     {#if ekResult}
-      <pre class="text-xs text-green-400 bg-gray-900 rounded p-2 overflow-x-auto">{ekResult}</pre>
+      <pre class="max-h-28 overflow-auto text-xs text-green-400 bg-gray-900 rounded p-2">{ekResult}</pre>
     {/if}
     {#if ekError}
       <p class="text-sm text-red-400">{ekError}</p>
     {/if}
+
+    <details class="rounded border border-gray-700 bg-gray-900/70 p-2">
+      <summary class="cursor-pointer text-sm font-semibold text-sky-200">Verify TPM Quote</summary>
+      <div class="mt-2 space-y-2">
+        <input
+          type="text"
+          placeholder="Expected nonce hex (optional)"
+          bind:value={verifyNonce}
+          class="w-full p-2 bg-gray-800 border border-gray-600 rounded text-gray-100 placeholder-gray-500"
+        />
+        <textarea
+          placeholder="Paste quote file contents here"
+          bind:value={verifyQuoteText}
+          rows="6"
+          class="w-full rounded border border-gray-600 bg-gray-950 p-2 font-mono text-xs text-gray-200 placeholder-gray-500"
+        ></textarea>
+        <button
+          onclick={doVerifyQuote}
+          disabled={verifyLoading || !verifyQuoteText.trim()}
+          class="w-full py-2 rounded font-medium transition-colors
+            {verifyLoading || !verifyQuoteText.trim()
+              ? 'bg-sky-900 text-sky-400 cursor-not-allowed'
+              : 'bg-sky-700 hover:bg-sky-600 text-white'}"
+        >
+          {verifyLoading ? "Verifying Quote..." : "Verify Quote"}
+        </button>
+        {#if verifyResult}
+          <pre class="max-h-32 overflow-auto rounded bg-gray-950 p-2 text-xs text-green-400">{verifyResult}</pre>
+        {/if}
+        {#if verifyError}
+          <p class="text-sm text-red-400">{verifyError}</p>
+        {/if}
+      </div>
+    </details>
   </div>
 </div>

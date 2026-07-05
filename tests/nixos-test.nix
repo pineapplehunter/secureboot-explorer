@@ -46,12 +46,16 @@ testers.nixosTest {
               IMA_QUEUE_EARLY_BOOT_KEYS = yes;
               IMA_READ_POLICY = yes;
               IMA_WRITE_POLICY = yes;
+              CRYPTO_AEAD = yes;
+              CRYPTO_AES_NI_INTEL = yes;
+              CRYPTO_LIB_GF128MUL = yes;
             };
           }
         ];
         kernelParams = [
           "ima=on"
           "ima_policy=critical_data"
+          "ima_policy=tcb"
           "ima_hash=sha256"
         ];
       };
@@ -109,6 +113,10 @@ testers.nixosTest {
 
     # TPM device must be present
     machine.succeed("test -e /dev/tpmrm0 -o -e /dev/tpm0")
+
+    # These crypto primitives are needed early in boot on encrypted systems.
+    # Build them in so they cannot appear as unmeasured loadable modules.
+    machine.fail("grep -E '^(aead|aesni_intel|gf128mul) ' /proc/modules")
 
     # securityfs is where the kernel exposes the IMA measurement log.
     machine.succeed("mountpoint -q /sys/kernel/security || mount -t securityfs securityfs /sys/kernel/security")
