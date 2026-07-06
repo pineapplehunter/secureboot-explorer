@@ -13,6 +13,13 @@ GUI + CLI tools for parsing and exploring UEFI TPM boot logs, Linux IMA measurem
 - Cross-reference kernel modules against IMA `init_module` measurements by hashing compressed `.ko.xz`/`.ko.zst`/`.ko.gz` modules
 - NixOS test VM with SecureBoot + IMA + swtpm for integration testing
 
+## TODO
+- Move privileged reads into a small root-owned system D-Bus daemon.
+- The daemon should only return raw TPM PCR data, BIOS event log bytes, and IMA event log bytes.
+- Keep parsing and display logic in the application.
+- Pass the IMA hash algorithm back to the application if it is needed for parsing.
+- Do not add TPM quote generation or verification to the daemon for now.
+
 ## Build
 
 ### Tauri app

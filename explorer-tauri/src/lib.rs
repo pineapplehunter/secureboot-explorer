@@ -1,4 +1,4 @@
-use color_eyre::{eyre::Context, Result};
+use color_eyre::{Result, eyre::Context};
 use serde::{Deserialize, Serialize};
 use tracing_subscriber::EnvFilter;
 mod commands;

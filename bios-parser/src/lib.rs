@@ -1,8 +1,8 @@
 use std::fmt;
 
-use nom::bytes::complete::take;
-use nom::number::complete::{le_u16, le_u32, le_u8};
 use nom::IResult;
+use nom::bytes::complete::take;
+use nom::number::complete::{le_u8, le_u16, le_u32};
 
 /// TPM algorithm IDs used in the event log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

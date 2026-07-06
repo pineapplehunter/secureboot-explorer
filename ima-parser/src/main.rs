@@ -3,7 +3,7 @@ use std::process;
 
 use clap::Parser;
 
-use ima_parser::{parse_all_entries, skip_kexec_header, HashAlgorithm};
+use ima_parser::{HashAlgorithm, parse_all_entries, skip_kexec_header};
 
 #[derive(Parser)]
 #[command(

@@ -1,0 +1,19 @@
+[package]
+name = "secureboot-explorer-daemon"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "secureboot_explorer_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "secureboot-explorer-daemon"
+path = "src/bin/secureboot-explorer-daemon.rs"
+
+[dependencies]
+color-eyre = "0.6.5"
+ima-parser = { path = "../ima-parser" }
+tss-esapi = "7"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+zbus = "5"

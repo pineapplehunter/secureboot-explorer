@@ -45,7 +45,7 @@
   });
 
   function matchPcr(label: string, filterNum: number): boolean {
-    const m = label.match(/PCR[= ](\d+)/);
+    const m = label.match(/PCR(?:[= -])0*(\d+)/);
     return m ? parseInt(m[1]) === filterNum : true;
   }
 

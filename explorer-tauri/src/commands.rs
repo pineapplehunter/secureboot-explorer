@@ -7,9 +7,7 @@ use std::{
 use bios_parser::parse_boot_log;
 use directories::ProjectDirs;
 use ima_parser::{decode_template_data, parse_all_entries, skip_kexec_header};
-use sqlx::{
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
-};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 use tss_esapi::abstraction::nv;
 use tss_esapi::attributes::SessionAttributesBuilder;
@@ -34,8 +32,10 @@ use crate::{
     ModuleMeasurementAnnotation, ModuleXref,
 };
 use color_eyre::{
-    Result, eyre::{Context, ContextCompat, eyre}
+    Result,
+    eyre::{Context, ContextCompat, eyre},
 };
+use secureboot_explorer_daemon as daemon;
 
 static PROJECT_DIRS: LazyLock<ProjectDirs> = LazyLock::new(|| {
     ProjectDirs::from("io.github", "pineapplehunter", "Secureboot Explorer").unwrap()
@@ -276,15 +276,10 @@ async fn module_hash_cache_store(
     Ok(())
 }
 
-fn read_measurement_file(path: &str) -> std::result::Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|e| format!("read error: {e}"))
-}
-
 #[tauri::command]
 pub fn load_uefi_log() -> std::result::Result<Vec<Entry>, String> {
     let result: std::result::Result<Vec<Entry>, String> = (|| {
-        let path = "/sys/kernel/security/tpm0/binary_bios_measurements";
-        let data = read_measurement_file(path)?;
+        let data = daemon::read_bios_event_log_bytes().map_err(|e| format!("BIOS log: {e}"))?;
         let (_remaining, parsed) = parse_boot_log(&data).map_err(|e| format!("BIOS parse: {e}"))?;
         let entries: Vec<Entry> = parsed
             .iter()
@@ -368,12 +363,20 @@ fn detect_ima_hash_algorithm() -> ima_parser::HashAlgorithm {
 
 fn parse_ima_entries(
     data: &[u8],
+    algo_hint: Option<&str>,
 ) -> Result<(ima_parser::HashAlgorithm, Vec<ima_parser::MeasurementEntry>)> {
     let (rest, _header_info) = skip_kexec_header(data).unwrap();
 
     let mut candidates = Vec::new();
+    if let Some(algo_hint) = algo_hint {
+        if let Ok(algo) = algo_hint.parse::<ima_parser::HashAlgorithm>() {
+            candidates.push(algo);
+        }
+    }
     let detected = detect_ima_hash_algorithm();
-    candidates.push(detected);
+    if !candidates.contains(&detected) {
+        candidates.push(detected);
+    }
     for &name in ima_parser::HashAlgorithm::ALL {
         if let Ok(algo) = name.parse::<ima_parser::HashAlgorithm>() {
             if !candidates.contains(&algo) {
@@ -405,31 +408,16 @@ fn parse_ima_entries(
     Err(last_err.unwrap_or_else(|| eyre!("no IMA algorithms produced entries")))
 }
 
-#[cfg(test)]
-const IMA_BINARY_MEASUREMENT_PATH: &str =
-    "/sys/kernel/security/integrity/ima/binary_runtime_measurements";
-const IMA_BINARY_MEASUREMENT_PATHS: &[&str] = &[
-    "/sys/kernel/security/integrity/ima/binary_runtime_measurements",
-    "/sys/kernel/security/ima/binary_runtime_measurements",
-];
-
-fn read_ima_measurement_data() -> Result<(String, Vec<u8>)> {
-    let mut errors = Vec::new();
-    for path in IMA_BINARY_MEASUREMENT_PATHS {
-        match std::fs::read(path) {
-            Ok(data) => return Ok(((*path).to_string(), data)),
-            Err(e) => errors.push(format!("{path}: {e}")),
-        }
-    }
-    Err(eyre!("read IMA log failed: {}", errors.join("; ")))
+fn read_ima_measurement_data() -> Result<(Vec<u8>, String)> {
+    daemon::read_ima_event_log_bytes()
 }
 
 #[tracing::instrument(skip_all)]
 #[tauri::command]
 pub fn load_ima_log() -> Vec<Entry> {
-    let (path, data) = read_ima_measurement_data().unwrap();
-    tracing::info!(path, bytes = data.len(), "read IMA log");
-    let (algo, parsed) = parse_ima_entries(&data).unwrap();
+    let (data, algo_name) = read_ima_measurement_data().unwrap();
+    tracing::info!(bytes = data.len(), algo = %algo_name, "read IMA log");
+    let (algo, parsed) = parse_ima_entries(&data, Some(&algo_name)).unwrap();
     tracing::info!(%algo, count = parsed.len(), "using IMA hash algorithm");
     let entries: Vec<Entry> = parsed
         .iter()
@@ -481,10 +469,14 @@ pub fn load_ima_log() -> Vec<Entry> {
         .collect();
     tracing::info!(count = entries.len(), "parsed IMA entries");
     if entries.is_empty() {
-        tracing::warn!(path, "IMA log parsed to zero entries");
+        tracing::warn!("IMA log parsed to zero entries");
     }
     entries
 }
+
+#[cfg(test)]
+const IMA_BINARY_MEASUREMENT_PATH: &str =
+    "/sys/kernel/security/integrity/ima/binary_runtime_measurements";
 
 fn make_context() -> std::result::Result<tss_esapi::Context, String> {
     use std::str::FromStr;
@@ -573,55 +565,15 @@ fn parse_algo(s: &str) -> std::result::Result<HashingAlgorithm, String> {
 #[tauri::command]
 pub fn read_tpm_pcrs() -> std::result::Result<Vec<Entry>, String> {
     let result: std::result::Result<Vec<Entry>, String> = (|| {
-        use std::str::FromStr;
-        let conf = TctiNameConf::from_environment_variable().unwrap_or(TctiNameConf::Device(
-            DeviceConfig::from_str("/dev/tpmrm0").unwrap(),
-        ));
-        let mut context = tss_esapi::Context::new(conf).map_err(|e| format!("TPM init: {e}"))?;
-
-        let mut entries = Vec::new();
-        for chunk in (0..24).collect::<Vec<_>>().chunks(8) {
-            let slots: Vec<PcrSlot> = chunk
-                .iter()
-                .map(|&i| PcrSlot::try_from(1u32 << i).unwrap())
-                .collect();
-
-            let selection = PcrSelectionListBuilder::new()
-                .with_selection(HashingAlgorithm::Sha256, &slots)
-                .build()
-                .map_err(|e| format!("PCR selection: {e}"))?;
-
-            let (_counter, read_sel, digest_list) = context
-                .pcr_read(selection)
-                .map_err(|e| format!("PCR read: {e}"))?;
-
-            let actual_pcrs: Vec<u32> = read_sel
-                .get_selections()
-                .first()
-                .map(|sel| {
-                    sel.selected()
-                        .iter()
-                        .map(|slot| u32::from(*slot).trailing_zeros())
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            for (i, digest) in digest_list.value().iter().enumerate() {
-                let pcr_index = actual_pcrs.get(i).copied().unwrap_or(chunk[i] as u32);
-                let hex_val = hex(digest.as_ref());
-                entries.push(Entry {
-                    label: format!("PCR {pcr_index}"),
-                    detail: format!("PCR {pcr_index}: {hex_val}"),
-                    digest: String::new(),
-                });
-            }
-        }
-        entries.sort_by_key(|e| {
-            e.label
-                .strip_prefix("PCR ")
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0)
-        });
+        let pcrs = daemon::read_tpm_pcr_values().map_err(|e| format!("TPM PCRs: {e}"))?;
+        let entries = pcrs
+            .into_iter()
+            .map(|(pcr_index, digest)| Entry {
+                label: format!("PCR {pcr_index}"),
+                detail: format!("PCR {pcr_index}: {}", hex(&digest)),
+                digest: String::new(),
+            })
+            .collect();
         Ok::<Vec<Entry>, String>(entries)
     })();
 
@@ -816,7 +768,7 @@ pub fn verify_tpm_quote_impl(quote_text: String, expected_nonce: String) -> Resu
         .wrap_err("quote text is missing attestation")
         .and_then(decode_hex)?;
     let signature_bytes = quote_field(&quote_text, "signature")
-        .wrap_err( "quote text is missing signature")
+        .wrap_err("quote text is missing signature")
         .and_then(decode_hex)?;
 
     if !expected_nonce.trim().is_empty() {
@@ -830,8 +782,7 @@ pub fn verify_tpm_quote_impl(quote_text: String, expected_nonce: String) -> Resu
         }
     }
 
-    let attest =
-        Attest::unmarshall(&attestation_bytes).wrap_err("unmarshall attest")?;
+    let attest = Attest::unmarshall(&attestation_bytes).wrap_err("unmarshall attest")?;
     if attest.extra_data().value() != &qualifying_data[..] {
         return Err(eyre!(
             "attestation extraData mismatch: qualifying_data={}, extraData={}",
@@ -845,8 +796,7 @@ pub fn verify_tpm_quote_impl(quote_text: String, expected_nonce: String) -> Resu
         other => return Err(eyre!("attestation is not a quote: {other:?}")),
     };
 
-    let signature = Signature::unmarshall(&signature_bytes)
-        .wrap_err("unmarshall signature")?;
+    let signature = Signature::unmarshall(&signature_bytes).wrap_err("unmarshall signature")?;
     let sig_hash_alg = signature_hash_algorithm(&signature)?;
     let digest = Digest::try_from(hash_for_tpm_alg(&attestation_bytes, sig_hash_alg)?)
         .wrap_err("build attestation digest")?;
@@ -854,8 +804,7 @@ pub fn verify_tpm_quote_impl(quote_text: String, expected_nonce: String) -> Resu
     let ak_path = PROJECT_DIRS.data_dir().join("ak.bin");
     let ak_data = std::fs::read(&ak_path)
         .wrap_err_with(|| format!("read AK public {}", ak_path.display()))?;
-    let ak_public =
-        Public::unmarshall(&ak_data).wrap_err("unmarshall AK public")?;
+    let ak_public = Public::unmarshall(&ak_data).wrap_err("unmarshall AK public")?;
     let mut context = make_context().map_err(|e| eyre!("{e}"))?;
     let key_handle = context
         .load_external_public(ak_public, Hierarchy::Owner)
@@ -904,7 +853,7 @@ struct ModuleMeasurement {
 }
 
 fn extract_ima_module_measurements(data: &[u8]) -> Result<Vec<ModuleMeasurement>> {
-    let (_algo, entries) = parse_ima_entries(data)?;
+    let (_algo, entries) = parse_ima_entries(data, None)?;
 
     let mut results = Vec::new();
     for entry in &entries {
@@ -981,10 +930,7 @@ fn is_module_file(path: &Path) -> bool {
 }
 
 fn insert_module_hashes(
-    module_hashes: &mut std::collections::HashMap<
-        String,
-        Result<Vec<ModuleHashCandidateBytes>>,
-    >,
+    module_hashes: &mut std::collections::HashMap<String, Result<Vec<ModuleHashCandidateBytes>>>,
     module_name: String,
     candidates: Vec<ModuleHashCandidateBytes>,
 ) {
@@ -1006,10 +952,7 @@ fn insert_module_hashes(
     }
 }
 
-fn collect_module_paths_from_dir(
-    dir: &Path,
-    module_paths: &mut Vec<PathBuf>,
-) -> Result<()> {
+fn collect_module_paths_from_dir(dir: &Path, module_paths: &mut Vec<PathBuf>) -> Result<()> {
     let entries = std::fs::read_dir(dir).wrap_err_with(|| format!("read_dir {dir:?}"))?;
     for entry in entries {
         let entry = entry.wrap_err_with(|| format!("read_dir entry {dir:?}"))?;
@@ -1223,10 +1166,7 @@ fn compute_hash(data: &[u8], algo_name: &str) -> Result<Vec<u8>> {
 
 fn reconcile_module_cross_reference(
     loaded: &[String],
-    module_hashes: &std::collections::HashMap<
-        String,
-        Result<Vec<ModuleHashCandidateBytes>>,
-    >,
+    module_hashes: &std::collections::HashMap<String, Result<Vec<ModuleHashCandidateBytes>>>,
     measurements: &[ModuleMeasurement],
     algo: &str,
 ) -> ModuleXref {
@@ -1354,16 +1294,19 @@ fn reconcile_module_cross_reference(
 
 #[tracing::instrument(skip_all)]
 pub fn cross_reference_modules_blocking() -> Result<ModuleXref> {
-    let (_path, ima_data) = read_ima_measurement_data()?;
-    cross_reference_modules_from_data(&ima_data)
+    let (ima_data, algo_name) = read_ima_measurement_data()?;
+    cross_reference_modules_from_data(&ima_data, Some(&algo_name))
 }
 
 pub fn cross_reference_modules_from_path(ima_path: &str) -> Result<ModuleXref> {
     let ima_data = std::fs::read(ima_path).wrap_err("read IMA log")?;
-    cross_reference_modules_from_data(&ima_data)
+    cross_reference_modules_from_data(&ima_data, None)
 }
 
-fn cross_reference_modules_from_data(ima_data: &[u8]) -> Result<ModuleXref> {
+fn cross_reference_modules_from_data(
+    ima_data: &[u8],
+    algo_hint: Option<&str>,
+) -> Result<ModuleXref> {
     let proc_modules = std::fs::read_to_string("/proc/modules").wrap_err("read /proc/modules")?;
 
     let fingerprint = xref_fingerprint(&proc_modules, ima_data);
@@ -1389,7 +1332,11 @@ fn cross_reference_modules_from_data(ima_data: &[u8]) -> Result<ModuleXref> {
     let algo = measurements
         .first()
         .map(|m| m.algo.clone())
-        .unwrap_or_else(|| detect_ima_hash_algorithm().to_string());
+        .unwrap_or_else(|| {
+            algo_hint
+                .map(std::string::ToString::to_string)
+                .unwrap_or_else(|| detect_ima_hash_algorithm().to_string())
+        });
     let release = std::process::Command::new("uname")
         .arg("-r")
         .output()
@@ -1692,9 +1639,21 @@ mod tests {
         assert!(
             !result.hash_verified.is_empty(),
             "expected at least one module hash verified, got: verified={:?}, loaded_not_in_ima_log={:?}, skipped={:?}",
-            result.hash_verified.iter().map(|h| &h.module).collect::<Vec<_>>(),
-            result.loaded_not_in_ima_log.iter().map(|h| &h.module).collect::<Vec<_>>(),
-            result.hash_skipped.iter().map(|s| &s.module).collect::<Vec<_>>(),
+            result
+                .hash_verified
+                .iter()
+                .map(|h| &h.module)
+                .collect::<Vec<_>>(),
+            result
+                .loaded_not_in_ima_log
+                .iter()
+                .map(|h| &h.module)
+                .collect::<Vec<_>>(),
+            result
+                .hash_skipped
+                .iter()
+                .map(|s| &s.module)
+                .collect::<Vec<_>>(),
         );
     }
 

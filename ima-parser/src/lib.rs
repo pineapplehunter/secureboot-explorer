@@ -1,10 +1,10 @@
 use std::fmt;
 use std::str::FromStr;
 
-use nom::bytes::complete::take;
-use nom::number::complete::le_u32;
 use nom::IResult;
 use nom::Parser;
+use nom::bytes::complete::take;
+use nom::number::complete::le_u32;
 
 /// Hash algorithms known to the Linux kernel for IMA/TPM measurements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

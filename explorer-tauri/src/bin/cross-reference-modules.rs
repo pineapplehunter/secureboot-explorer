@@ -1,7 +1,9 @@
+extern crate secureboot_toolbox as app;
+
 fn main() -> color_eyre::Result<()> {
     let result = match std::env::args().nth(1) {
-        Some(path) => secureboot_toolbox_lib::cross_reference_modules_from_path(&path),
-        None => secureboot_toolbox_lib::cross_reference_modules_blocking(),
+        Some(path) => app::cross_reference_modules_from_path(&path),
+        None => app::cross_reference_modules_blocking(),
     };
 
     match result {
