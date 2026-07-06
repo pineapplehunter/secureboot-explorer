@@ -20,7 +20,7 @@ const ENV_KEEP: &[&str] = &[
     // "TERM",
     // "COLORTERM",
     // "SSH_AUTH_SOCK",
-    "XDG_CACHE_HOME",
+    // "XDG_CACHE_HOME",
     "XDG_RUNTIME_DIR",
 ];
 
