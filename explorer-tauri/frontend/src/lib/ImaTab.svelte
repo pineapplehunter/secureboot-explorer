@@ -5,6 +5,7 @@
   interface Entry {
     label: string;
     detail: string;
+    digest: string;
   }
 
   interface HashResult {
@@ -30,11 +31,19 @@
     }[];
   }
 
+  interface ModuleMeasurementAnnotation {
+    digest: string;
+    event_name: string;
+    module: string;
+    path: string;
+  }
+
   interface ModuleXref {
     loaded_module_count: number;
     checked_loaded_count: number;
     skipped_loaded_count: number;
     measurement_count: number;
+    measurement_annotations: ModuleMeasurementAnnotation[];
     measured_and_loaded: string[];
     loaded_not_measured: string[];
     measured_not_loaded: string[];
@@ -75,6 +84,12 @@
           return isNaN(pcr) || matchPcr(e.label, pcr);
         })
       : entries
+  );
+
+  let annotationsByDigest = $derived(
+    new Map(
+      xref?.measurement_annotations.map((annotation) => [annotation.digest, annotation]) ?? []
+    )
   );
 
   async function doXref() {
@@ -126,9 +141,47 @@
       <p class="text-gray-500 text-center mt-8">No entries</p>
     {:else}
       {#each filtered as entry, i}
-        <div class="rounded p-3 mb-2 border {entry.label.includes('module') ? 'border-purple-700 bg-purple-950/20' : 'border-gray-700 bg-gray-800'}">
-          <p class="text-sm font-medium {entry.label.includes('module') ? 'text-purple-200' : 'text-blue-300'}">{i} - {entry.label}</p>
-          <p class="text-xs text-gray-400 mt-1 whitespace-pre-wrap">{entry.detail}</p>
+        {@const annotation = xref ? annotationsByDigest.get(entry.digest) : undefined}
+        {@const bufferLoad = entry.label.includes('module-load buffer')}
+        {@const displayLabel = bufferLoad && annotation ? `${entry.label} · ${annotation.module}` : entry.label}
+        <div
+          class="rounded p-3 mb-2 border
+            {annotation
+              ? bufferLoad
+                ? 'border-fuchsia-500 bg-fuchsia-950/20 ring-1 ring-fuchsia-500/30'
+                : 'border-purple-700 bg-purple-950/20'
+              : 'border-gray-700 bg-gray-800'}"
+        >
+          <div class="flex flex-wrap items-center gap-2">
+            <p class="text-sm font-medium {annotation ? 'text-fuchsia-200' : 'text-blue-300'}">{i} - {displayLabel}</p>
+            {#if bufferLoad}
+              {#if annotation}
+                <span class="rounded-full border border-fuchsia-500/50 bg-fuchsia-950/40 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-fuchsia-200">
+                  Module: {annotation.module}
+                </span>
+                <span class="rounded-full border border-fuchsia-500/40 bg-fuchsia-950/30 px-2 py-0.5 text-[10px] tracking-wide text-fuchsia-100">
+                  File: {annotation.path}
+                </span>
+              {:else}
+                <span class="rounded-full border border-fuchsia-500/50 bg-fuchsia-950/40 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-fuchsia-200">
+                  Buffer load
+                </span>
+              {/if}
+            {/if}
+          </div>
+
+          <div class="mt-2 rounded border border-gray-600 bg-gray-950/60 p-2">
+            <p class="text-[11px] font-semibold uppercase tracking-wide text-gray-400">Original log</p>
+            <p class="mt-1 text-xs text-gray-300 whitespace-pre-wrap">{entry.detail}</p>
+          </div>
+
+          {#if annotation}
+            <div class="mt-2 rounded border border-fuchsia-500/60 bg-fuchsia-950/35 p-2 text-xs text-fuchsia-50">
+              <p class="font-semibold text-fuchsia-200">Added by SecureBoot Toolbox</p>
+              <p class="mt-1 break-all text-fuchsia-100">Module: {annotation.module}</p>
+              <p class="mt-1 break-all text-fuchsia-100">File: {annotation.path}</p>
+            </div>
+          {/if}
         </div>
       {/each}
     {/if}

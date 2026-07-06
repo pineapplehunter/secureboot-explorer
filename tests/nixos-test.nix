@@ -46,6 +46,7 @@ testers.nixosTest {
               IMA_QUEUE_EARLY_BOOT_KEYS = yes;
               IMA_READ_POLICY = yes;
               IMA_WRITE_POLICY = yes;
+
               CRYPTO_AEAD = yes;
               CRYPTO_AES_NI_INTEL = yes;
               CRYPTO_LIB_GF128MUL = yes;
@@ -86,6 +87,7 @@ testers.nixosTest {
         tpm2-tss
         openssl
         pkg-config
+        file
         xz
         zstd
         gzip
@@ -103,7 +105,8 @@ testers.nixosTest {
     machine.succeed("sbctl enroll-keys --yes-this-might-brick-my-machine")
     machine.succeed("sbctl sign /boot/EFI/systemd/systemd-bootx64.efi")
     machine.succeed("sbctl sign /boot/EFI/BOOT/BOOTX64.EFI")
-    machine.succeed("sbctl sign /boot/EFI/nixos/*.efi")
+    machine.succeed("for f in /boot/EFI/nixos/*bzImage*.efi; do [ -e \"$f\" ] && sbctl sign \"$f\"; done")
+    machine.succeed("for f in /boot/EFI/nixos/*.efi; do file -b \"$f\" | grep -q 'PE32.*x86-64' && sbctl sign \"$f\" || echo \"skipping non-x86_64 PE EFI: $f\"; done")
 
     machine.shutdown()
     machine.start()

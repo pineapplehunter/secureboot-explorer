@@ -2,6 +2,7 @@
 name = "secureboot-toolbox"
 version = "0.1.0"
 edition = "2021"
+default-run = "secureboot-toolbox"
 
 [lib]
 name = "secureboot_toolbox_lib"
@@ -21,5 +22,8 @@ sha1 = "0.11"
 sha2 = "0.11"
 sha3 = "0.12"
 libc = "0.2"
+sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+directories = "6.0.0"
+color-eyre = "0.6.5"

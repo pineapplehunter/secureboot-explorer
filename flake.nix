@@ -12,7 +12,6 @@
     { flake-parts, ... }@inputs:
     flake-parts.lib.mkFlake { inherit inputs; } {
       systems = [
-        "aarch64-darwin"
         "aarch64-linux"
         "x86_64-linux"
       ];
@@ -41,6 +40,7 @@
               webkitgtk_4_1
               nodejs
               cargo-tauri
+              sqlx-cli
               (rust-bin.stable.latest.default.override {
                 extensions = [
                   "rust-src"
@@ -49,6 +49,7 @@
                 targets = [ ];
               })
             ];
+            env.DATABASE_URL = "sqlite::memory:";
           };
 
           # Use nixfmt for all nix files

@@ -1,4 +1,4 @@
-fn main() {
+fn main() -> color_eyre::Result<()> {
     let result = match std::env::args().nth(1) {
         Some(path) => secureboot_toolbox_lib::cross_reference_modules_from_path(&path),
         None => secureboot_toolbox_lib::cross_reference_modules_blocking(),
@@ -6,14 +6,12 @@ fn main() {
 
     match result {
         Ok(result) => {
-            println!(
-                "{}",
-                serde_json::to_string(&result).expect("serialize cross-reference result")
-            );
+            println!("{}", serde_json::to_string(&result)?);
         }
         Err(err) => {
-            eprintln!("cross_reference_modules failed: {err}");
-            std::process::exit(1);
+            return Err(err);
         }
     }
+
+    Ok(())
 }

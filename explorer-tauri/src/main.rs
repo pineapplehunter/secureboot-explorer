@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use color_eyre::eyre::Context;
+
 #[cfg(target_os = "linux")]
 use std::{ffi::OsString, process::Command};
 
@@ -18,6 +20,7 @@ const ENV_KEEP: &[&str] = &[
     // "TERM",
     // "COLORTERM",
     // "SSH_AUTH_SOCK",
+    "XDG_CACHE_HOME",
     "XDG_RUNTIME_DIR",
 ];
 
@@ -27,12 +30,12 @@ fn is_root() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn relaunch_as_root() -> Result<(), String> {
+fn relaunch_as_root() -> color_eyre::Result<()> {
     if is_root() {
         return Ok(());
     }
 
-    let exe = std::env::current_exe().map_err(|e| format!("locate executable: {e}"))?;
+    let exe = std::env::current_exe().wrap_err("locate executable")?;
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
 
     let mut command = Command::new("pkexec");
@@ -50,24 +53,23 @@ fn relaunch_as_root() -> Result<(), String> {
     command.arg(exe);
     command.args(args);
 
-    let status = command
-        .status()
-        .map_err(|e| format!("failed to execute pkexec: {e}"))?;
+    let status = command.status().wrap_err("failed to execute pkexec")?;
 
     std::process::exit(status.code().unwrap_or(1));
 }
 
-fn run_cross_reference_mode() -> Result<(), String> {
+fn run_cross_reference_mode() -> color_eyre::Result<()> {
     let result = secureboot_toolbox_lib::cross_reference_modules_blocking()?;
     println!(
         "{}",
-        serde_json::to_string(&result)
-            .map_err(|e| format!("serialize cross-reference result: {e}"))?
+        serde_json::to_string(&result).wrap_err("serialize cross-reference result")?
     );
     Ok(())
 }
 
 fn main() {
+    color_eyre::install().expect("setup color-eyre for error reporting");
+
     if std::env::var_os("SECUREBOOT_TOOLBOX_XREF").is_some() {
         if let Err(err) = run_cross_reference_mode() {
             eprintln!("cross_reference_modules failed: {err}");
@@ -81,5 +83,8 @@ fn main() {
         relaunch_as_root().expect("failed to re-exec via pkexec");
     }
 
-    secureboot_toolbox_lib::run();
+    if let Err(err) = secureboot_toolbox_lib::run() {
+        eprintln!("{err:?}");
+        std::process::exit(1);
+    }
 }

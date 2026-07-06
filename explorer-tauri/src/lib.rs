@@ -1,6 +1,6 @@
+use color_eyre::{eyre::Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing_subscriber::EnvFilter;
-
 mod commands;
 
 pub use commands::*;
@@ -9,6 +9,7 @@ pub use commands::*;
 pub struct Entry {
     pub label: String,
     pub detail: String,
+    pub digest: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +18,7 @@ pub struct ModuleXref {
     pub checked_loaded_count: usize,
     pub skipped_loaded_count: usize,
     pub measurement_count: usize,
+    pub measurement_annotations: Vec<ModuleMeasurementAnnotation>,
     pub measured_and_loaded: Vec<String>,
     pub loaded_not_measured: Vec<String>,
     pub measured_not_loaded: Vec<String>,
@@ -54,14 +56,22 @@ pub struct ModuleHashCandidate {
     pub path: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModuleMeasurementAnnotation {
+    pub digest: String,
+    pub event_name: String,
+    pub module: String,
+    pub path: String,
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
+pub fn run() -> Result<()> {
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
+    tracing_subscriber::fmt()
         .with_env_filter(env_filter)
         .with_target(false)
         .with_thread_names(true)
-        .try_init();
+        .init();
 
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -75,5 +85,7 @@ pub fn run() {
             commands::read_ek_cert,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .wrap_err("error while running tauri application")?;
+
+    Ok(())
 }

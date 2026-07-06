@@ -5,6 +5,7 @@
   interface Entry {
     label: string;
     detail: string;
+    digest: string;
   }
 
   let entries = $state<Entry[]>([]);
