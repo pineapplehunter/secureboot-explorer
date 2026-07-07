@@ -1,4 +1,6 @@
 use std::{
+    fs::File,
+    io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
@@ -8,10 +10,7 @@ use bios_parser::parse_boot_log;
 use directories::ProjectDirs;
 use ima_parser::{decode_template_data, parse_all_entries, skip_kexec_header};
 use sqlx::{Row, SqlitePool};
-use sqlx::{
-    migrate::Migrator,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
-};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use tss_esapi::abstraction::nv;
 use tss_esapi::attributes::SessionAttributesBuilder;
 use tss_esapi::constants::SessionType;
@@ -40,17 +39,257 @@ use color_eyre::{
 };
 use secureboot_explorer_daemon as daemon;
 
+use sha2::digest::Digest as DigestTrait;
+use flate2::read::GzDecoder;
+use xz2::read::XzDecoder;
+use zstd::stream::read::Decoder as ZstdDecoder;
+
 static PROJECT_DIRS: LazyLock<ProjectDirs> = LazyLock::new(|| {
     ProjectDirs::from("io.github", "pineapplehunter", "Secureboot Explorer").unwrap()
 });
-
-const MIGRATOR: Migrator = sqlx::migrate!();
 
 #[derive(Clone)]
 struct ModuleHashCandidateBytes {
     digest: Vec<u8>,
     source: String,
     path: String,
+}
+
+struct ModuleHashCache {
+    pool: SqlitePool,
+}
+
+struct ModuleHashMatching {
+    release: String,
+    algo_name: String,
+    cache: ModuleHashCache,
+}
+
+struct CompressedFileReader {
+    inner: Box<dyn Read>,
+}
+
+impl Read for CompressedFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+trait CompressionBackend {
+    fn wrap(&self, reader: Box<dyn Read>) -> Result<CompressedFileReader>;
+}
+
+struct GzipCompression;
+struct XzCompression;
+struct ZstdCompression;
+
+impl CompressionBackend for GzipCompression {
+    fn wrap(&self, reader: Box<dyn Read>) -> Result<CompressedFileReader> {
+        Ok(CompressedFileReader {
+            inner: Box::new(GzDecoder::new(reader)),
+        })
+    }
+}
+
+impl CompressionBackend for XzCompression {
+    fn wrap(&self, reader: Box<dyn Read>) -> Result<CompressedFileReader> {
+        Ok(CompressedFileReader {
+            inner: Box::new(XzDecoder::new(reader)),
+        })
+    }
+}
+
+impl CompressionBackend for ZstdCompression {
+    fn wrap(&self, reader: Box<dyn Read>) -> Result<CompressedFileReader> {
+        let decoder = ZstdDecoder::new(reader).wrap_err("create zstd decoder")?;
+        Ok(CompressedFileReader {
+            inner: Box::new(decoder),
+        })
+    }
+}
+
+fn compression_backend_for_path(path: &Path) -> Option<Box<dyn CompressionBackend>> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name.ends_with(".xz") {
+        Some(Box::new(XzCompression))
+    } else if name.ends_with(".zst") {
+        Some(Box::new(ZstdCompression))
+    } else if name.ends_with(".gz") {
+        Some(Box::new(GzipCompression))
+    } else {
+        None
+    }
+}
+
+struct DigestSink<D> {
+    digest: D,
+}
+
+impl<D: DigestTrait> Write for DigestSink<D> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.digest.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hash_reader<D: DigestTrait, R: Read>(mut reader: R, digest: D) -> Result<Vec<u8>> {
+    let mut sink = DigestSink { digest };
+    io::copy(&mut reader, &mut sink).wrap_err("copy bytes into hash")?;
+    Ok(sink.digest.finalize().to_vec())
+}
+
+fn open_buffered_reader(path: &Path) -> Result<Box<dyn Read>> {
+    let file = File::open(path).wrap_err_with(|| format!("open {path:?}"))?;
+    Ok(Box::new(BufReader::new(file)))
+}
+
+fn hash_file(path: &Path, algo_name: &str) -> Result<Vec<u8>> {
+    let reader = open_buffered_reader(path)?;
+    match algo_name {
+        "sha1" => hash_reader(reader, sha1::Sha1::new()),
+        "sha256" => hash_reader(reader, sha2::Sha256::new()),
+        "sha384" => hash_reader(reader, sha2::Sha384::new()),
+        "sha512" => hash_reader(reader, sha2::Sha512::new()),
+        "sha224" => hash_reader(reader, sha2::Sha224::new()),
+        "sha3-256" => hash_reader(reader, sha3::Sha3_256::new()),
+        "sha3-384" => hash_reader(reader, sha3::Sha3_384::new()),
+        "sha3-512" => hash_reader(reader, sha3::Sha3_512::new()),
+        _ => Err(eyre!("hash algorithm {algo_name} not supported for verification")),
+    }
+}
+
+fn hash_compressed_file(path: &Path, algo_name: &str) -> Result<Option<Vec<u8>>> {
+    let Some(backend) = compression_backend_for_path(path) else {
+        return Ok(None);
+    };
+
+    let reader = backend.wrap(open_buffered_reader(path)?)?;
+    Ok(Some(match algo_name {
+        "sha1" => hash_reader(reader, sha1::Sha1::new())?,
+        "sha256" => hash_reader(reader, sha2::Sha256::new())?,
+        "sha384" => hash_reader(reader, sha2::Sha384::new())?,
+        "sha512" => hash_reader(reader, sha2::Sha512::new())?,
+        "sha224" => hash_reader(reader, sha2::Sha224::new())?,
+        "sha3-256" => hash_reader(reader, sha3::Sha3_256::new())?,
+        "sha3-384" => hash_reader(reader, sha3::Sha3_384::new())?,
+        "sha3-512" => hash_reader(reader, sha3::Sha3_512::new())?,
+        _ => return Err(eyre!("hash algorithm {algo_name} not supported for verification")),
+    }))
+}
+
+impl ModuleHashCache {
+    async fn open(db_path: Option<&Path>) -> Result<Self> {
+        Ok(Self {
+            pool: open_module_hash_cache_pool(db_path).await?,
+        })
+    }
+
+    async fn lookup_by_digest(
+        &self,
+        release: &str,
+        algo: &str,
+        path: &str,
+        compressed_digest: &[u8],
+    ) -> Result<Option<Vec<ModuleHashCandidateBytes>>> {
+        module_hash_cache_lookup(&self.pool, release, algo, path, compressed_digest).await
+    }
+
+    async fn lookup_by_path(
+        &self,
+        release: &str,
+        algo: &str,
+        path: &str,
+    ) -> Result<Option<Vec<ModuleHashCandidateBytes>>> {
+        module_hash_cache_lookup_by_path(&self.pool, release, algo, path).await
+    }
+
+    async fn store(
+        &self,
+        release: &str,
+        algo: &str,
+        path: &str,
+        compressed_digest: &[u8],
+        decompressed_digest: Option<&[u8]>,
+    ) -> Result<()> {
+        module_hash_cache_store(&self.pool, release, algo, path, compressed_digest, decompressed_digest)
+            .await
+    }
+}
+
+impl ModuleHashMatching {
+    async fn open(
+        release: impl Into<String>,
+        algo_name: impl Into<String>,
+        db_path: Option<&Path>,
+    ) -> Result<Self> {
+        Ok(Self {
+            release: release.into(),
+            algo_name: algo_name.into(),
+            cache: ModuleHashCache::open(db_path).await?,
+        })
+    }
+
+    async fn candidates_for_path(
+        &self,
+        path: &Path,
+    ) -> Result<Option<Vec<ModuleHashCandidateBytes>>> {
+        let path_string = path.display().to_string();
+
+        if let Some(cached) = self
+            .cache
+            .lookup_by_path(&self.release, &self.algo_name, &path_string)
+            .await?
+        {
+            return Ok(Some(cached));
+        }
+
+        let raw_digest = hash_file(path, &self.algo_name)?;
+
+        if let Some(cached) = self
+            .cache
+            .lookup_by_digest(&self.release, &self.algo_name, &path_string, &raw_digest)
+            .await?
+        {
+            return Ok(Some(cached));
+        }
+
+        let mut candidates = vec![ModuleHashCandidateBytes {
+            digest: raw_digest.clone(),
+            source: "file".into(),
+            path: path_string.clone(),
+        }];
+
+        if let Some(decompressed_hash) = hash_compressed_file(path, &self.algo_name)?
+            && decompressed_hash != candidates[0].digest
+        {
+            candidates.push(ModuleHashCandidateBytes {
+                digest: decompressed_hash,
+                source: "decompressed".into(),
+                path: path_string.clone(),
+            });
+        }
+
+        let decompressed_digest = candidates
+            .iter()
+            .find(|candidate| candidate.source == "decompressed")
+            .map(|candidate| candidate.digest.as_slice());
+
+        self.cache
+            .store(
+                &self.release,
+                &self.algo_name,
+                &path_string,
+                &candidates[0].digest,
+                decompressed_digest,
+            )
+            .await?;
+
+        Ok(Some(candidates))
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -137,7 +376,8 @@ async fn open_module_hash_cache_pool(db_path: Option<&Path>) -> Result<SqlitePoo
         .await
         .wrap_err("Failed to connect to db")?;
 
-    MIGRATOR.run(&pool).await.wrap_err("Failed to migrate db")?;
+    let migrator = sqlx::migrate!();
+    migrator.run(&pool).await.wrap_err("Failed to migrate db")?;
 
     Ok(pool)
 }
@@ -322,15 +562,13 @@ fn detect_ima_hash_algorithm() -> ima_parser::HashAlgorithm {
         "/sys/kernel/security/ima/binary_runtime_measurements",
         "/sys/kernel/security/ima/ascii_runtime_measurements",
     ] {
-        if let Ok(target) = std::fs::read_link(path) {
-            if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
-                if let Some(algo_name) = name.rsplit('_').next() {
-                    if let Ok(algo) = FromStr::from_str(algo_name) {
-                        tracing::info!(path, target = %target.display(), algo = %algo, "detected IMA hash algorithm from symlink");
-                        return algo;
-                    }
-                }
-            }
+        if let Ok(target) = std::fs::read_link(path)
+            && let Some(name) = target.file_name().and_then(|n| n.to_str())
+            && let Some(algo_name) = name.rsplit('_').next()
+            && let Ok(algo) = FromStr::from_str(algo_name)
+        {
+            tracing::info!(path, target = %target.display(), algo = %algo, "detected IMA hash algorithm from symlink");
+            return algo;
         }
     }
 
@@ -349,7 +587,7 @@ fn detect_ima_hash_algorithm() -> ima_parser::HashAlgorithm {
         return ima_parser::HashAlgorithm::Sha256;
     }
     let algo_from_field = fields[3].split(':').next().unwrap_or("sha256");
-    let algo = match FromStr::from_str(algo_from_field) {
+    match FromStr::from_str(algo_from_field) {
         Ok(a) => a,
         Err(_) => {
             // ima-ngv2 uses format "ima-ng:<algo>:..."
@@ -359,8 +597,7 @@ fn detect_ima_hash_algorithm() -> ima_parser::HashAlgorithm {
                 .unwrap_or("sha256");
             FromStr::from_str(algo_name).unwrap_or(ima_parser::HashAlgorithm::Sha256)
         }
-    };
-    algo
+    }
 }
 
 fn parse_ima_entries(
@@ -370,20 +607,20 @@ fn parse_ima_entries(
     let (rest, _header_info) = skip_kexec_header(data).unwrap();
 
     let mut candidates = Vec::new();
-    if let Some(algo_hint) = algo_hint {
-        if let Ok(algo) = algo_hint.parse::<ima_parser::HashAlgorithm>() {
-            candidates.push(algo);
-        }
+    if let Some(algo_hint) = algo_hint
+        && let Ok(algo) = algo_hint.parse::<ima_parser::HashAlgorithm>()
+    {
+        candidates.push(algo);
     }
     let detected = detect_ima_hash_algorithm();
     if !candidates.contains(&detected) {
         candidates.push(detected);
     }
     for &name in ima_parser::HashAlgorithm::ALL {
-        if let Ok(algo) = name.parse::<ima_parser::HashAlgorithm>() {
-            if !candidates.contains(&algo) {
-                candidates.push(algo);
-            }
+        if let Ok(algo) = name.parse::<ima_parser::HashAlgorithm>()
+            && !candidates.contains(&algo)
+        {
+            candidates.push(algo);
         }
     }
 
@@ -984,8 +1221,12 @@ fn collect_module_hashes(
     ];
 
     let db_path = PROJECT_DIRS.cache_dir().join("module-hashes.sqlite3");
-    let pool = tauri::async_runtime::block_on(open_module_hash_cache_pool(Some(&db_path)))
-        .wrap_err("setting up database")?;
+    let matching = tauri::async_runtime::block_on(ModuleHashMatching::open(
+        release,
+        algo_name,
+        Some(&db_path),
+    ))
+    .wrap_err("setting up database")?;
 
     let mut module_paths = Vec::new();
     for dir in &search_dirs {
@@ -1002,112 +1243,13 @@ fn collect_module_hashes(
             continue;
         };
 
-        if let Some(cached) = tauri::async_runtime::block_on(module_hash_cache_lookup_by_path(
-            &pool,
-            release,
-            algo_name,
-            &path.display().to_string(),
-        ))? {
-            insert_module_hashes(&mut module_hashes, module_name, cached);
-            continue;
-        }
-
-        let candidates = read_module_hash_candidates(&path, algo_name, release, &pool)
+        let candidates = tauri::async_runtime::block_on(matching.candidates_for_path(&path))?
+            .ok_or_else(|| eyre!("module hash matcher returned no candidates for {}", path.display()))
             .wrap_err_with(|| format!("{}", path.display()))?;
         insert_module_hashes(&mut module_hashes, module_name, candidates);
     }
 
     Ok(module_hashes)
-}
-
-fn read_module_hash_candidates(
-    path: &Path,
-    algo_name: &str,
-    release: &str,
-    pool: &SqlitePool,
-) -> Result<Vec<ModuleHashCandidateBytes>> {
-    let raw = std::fs::read(path).wrap_err_with(|| format!("read {path:?}"))?;
-    let name = path.to_string_lossy();
-    let raw_digest = compute_hash(&raw, algo_name)?;
-
-    if let Some(cached) = tauri::async_runtime::block_on(module_hash_cache_lookup(
-        pool,
-        release,
-        algo_name,
-        &path.display().to_string(),
-        &raw_digest,
-    ))? {
-        return Ok(cached);
-    }
-
-    let mut candidates = vec![ModuleHashCandidateBytes {
-        digest: raw_digest.clone(),
-        source: "file".into(),
-        path: path.display().to_string(),
-    }];
-
-    let decompressed = if name.ends_with(".xz") {
-        let child = std::process::Command::new("xz")
-            .args(["-d", "-c"])
-            .arg(path)
-            .output()
-            .wrap_err("xz -d -c")?;
-        if !child.status.success() {
-            None
-        } else {
-            Some(child.stdout)
-        }
-    } else if name.ends_with(".zst") {
-        let child = std::process::Command::new("zstd")
-            .args(["-d", "-c"])
-            .arg(path)
-            .output()
-            .wrap_err("zstd -d -c")?;
-        if !child.status.success() {
-            None
-        } else {
-            Some(child.stdout)
-        }
-    } else if name.ends_with(".gz") {
-        let child = std::process::Command::new("gzip")
-            .args(["-d", "-c"])
-            .arg(path)
-            .output()
-            .wrap_err("gzip -d -c")?;
-        if !child.status.success() {
-            None
-        } else {
-            Some(child.stdout)
-        }
-    } else {
-        None
-    };
-
-    if let Some(bytes) = decompressed {
-        let decompressed_hash = compute_hash(&bytes, algo_name)?;
-        if decompressed_hash != candidates[0].digest {
-            candidates.push(ModuleHashCandidateBytes {
-                digest: decompressed_hash,
-                source: "decompressed".into(),
-                path: path.display().to_string(),
-            });
-        }
-    }
-
-    let decompressed_digest = candidates
-        .iter()
-        .find(|candidate| candidate.source == "decompressed")
-        .map(|candidate| candidate.digest.as_slice());
-    tauri::async_runtime::block_on(module_hash_cache_store(
-        pool,
-        release,
-        algo_name,
-        &path.display().to_string(),
-        &candidates[0].digest,
-        decompressed_digest,
-    ))?;
-
-    Ok(candidates)
 }
 
 fn compute_hash(data: &[u8], algo_name: &str) -> Result<Vec<u8>> {
@@ -1590,7 +1732,7 @@ mod tests {
         );
     }
 
-    #[test]
+#[test]
     fn test_module_hash_cache_round_trip() {
         let cache_home =
             std::env::temp_dir().join(format!("secureboot-toolbox-cache-{}", std::process::id()));
@@ -1600,15 +1742,19 @@ mod tests {
         let path = cache_home.join("module.ko.xz");
         std::fs::write(&path, b"compressed-bytes").unwrap();
 
-        let pool = tauri::async_runtime::block_on(open_module_hash_cache_pool(None)).unwrap();
-
         let release = "test-release";
         let algo = "sha256";
         let raw_digest = compute_hash(b"compressed-bytes", algo).unwrap();
         let decompressed_digest = vec![0x7au8; 32];
 
-        tauri::async_runtime::block_on(module_hash_cache_store(
-            &pool,
+        let matching = tauri::async_runtime::block_on(ModuleHashMatching::open(
+            release,
+            algo,
+            None,
+        ))
+        .unwrap();
+
+        tauri::async_runtime::block_on(matching.cache.store(
             release,
             algo,
             &path.display().to_string(),
@@ -1617,7 +1763,9 @@ mod tests {
         ))
         .unwrap();
 
-        let candidates = read_module_hash_candidates(&path, algo, release, &pool).unwrap();
+        let candidates = tauri::async_runtime::block_on(matching.candidates_for_path(&path))
+            .unwrap()
+            .unwrap();
         assert_eq!(candidates.len(), 2);
         assert_eq!(candidates[0].source, "file");
         assert_eq!(candidates[1].source, "cache");

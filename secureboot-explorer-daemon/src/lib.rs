@@ -217,14 +217,12 @@ fn detect_ima_hash_algorithm() -> ima_parser::HashAlgorithm {
         "/sys/kernel/security/ima/binary_runtime_measurements",
         "/sys/kernel/security/ima/ascii_runtime_measurements",
     ] {
-        if let Ok(target) = std::fs::read_link(path) {
-            if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
-                if let Some(algo_name) = name.rsplit('_').next() {
-                    if let Ok(algo) = FromStr::from_str(algo_name) {
-                        return algo;
-                    }
-                }
-            }
+        if let Ok(target) = std::fs::read_link(path)
+            && let Some(name) = target.file_name().and_then(|n| n.to_str())
+            && let Some(algo_name) = name.rsplit('_').next()
+            && let Ok(algo) = FromStr::from_str(algo_name)
+        {
+            return algo;
         }
     }
 
@@ -242,7 +240,7 @@ fn detect_ima_hash_algorithm() -> ima_parser::HashAlgorithm {
         return ima_parser::HashAlgorithm::Sha256;
     }
     let algo_from_field = fields[3].split(':').next().unwrap_or("sha256");
-    let algo = match FromStr::from_str(algo_from_field) {
+    match FromStr::from_str(algo_from_field) {
         Ok(a) => a,
         Err(_) => {
             let algo_name = algo_from_field
@@ -251,8 +249,7 @@ fn detect_ima_hash_algorithm() -> ima_parser::HashAlgorithm {
                 .unwrap_or("sha256");
             FromStr::from_str(algo_name).unwrap_or(ima_parser::HashAlgorithm::Sha256)
         }
-    };
-    algo
+    }
 }
 
 fn read_bios_event_log_raw() -> std::result::Result<Vec<u8>, String> {
@@ -317,7 +314,7 @@ fn read_tpm_pcrs_raw() -> std::result::Result<Vec<(u32, Vec<u8>)>, String> {
 }
 
 pub fn authorize_client() -> Result<()> {
-    let _ = ensure_daemon_running()?;
+    ensure_daemon_running()?;
     let connection = client_connection()?;
     call_authorize(connection)?;
     Ok(())
@@ -332,7 +329,7 @@ fn call_authorize(connection: &zbus::blocking::Connection) -> Result<()> {
 }
 
 pub fn read_bios_event_log_bytes() -> Result<Vec<u8>> {
-    let _ = ensure_daemon_running()?;
+    ensure_daemon_running()?;
     let connection = client_connection()?;
     call_authorize(connection)?;
     let reply = connection
@@ -342,7 +339,7 @@ pub fn read_bios_event_log_bytes() -> Result<Vec<u8>> {
 }
 
 pub fn read_ima_event_log_bytes() -> Result<(Vec<u8>, String)> {
-    let _ = ensure_daemon_running()?;
+    ensure_daemon_running()?;
     let connection = client_connection()?;
     call_authorize(connection)?;
     let reply = connection
@@ -352,7 +349,7 @@ pub fn read_ima_event_log_bytes() -> Result<(Vec<u8>, String)> {
 }
 
 pub fn read_tpm_pcr_values() -> Result<Vec<(u32, Vec<u8>)>> {
-    let _ = ensure_daemon_running()?;
+    ensure_daemon_running()?;
     let connection = client_connection()?;
     call_authorize(connection)?;
     let reply = connection

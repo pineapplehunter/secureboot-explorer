@@ -24,3 +24,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 directories = "6.0.0"
 color-eyre = "0.6.5"
 secureboot-explorer-daemon = { path = "../secureboot-explorer-daemon" }
+flate2 = { version = "1", features = ["rust_backend"] }
+xz2 = "0.1"
+zstd = "0.13"
