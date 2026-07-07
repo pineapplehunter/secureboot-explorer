@@ -7,8 +7,11 @@ use std::{
 use bios_parser::parse_boot_log;
 use directories::ProjectDirs;
 use ima_parser::{decode_template_data, parse_all_entries, skip_kexec_header};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
+use sqlx::{
+    migrate::Migrator,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+};
 use tss_esapi::abstraction::nv;
 use tss_esapi::attributes::SessionAttributesBuilder;
 use tss_esapi::constants::SessionType;
@@ -40,6 +43,8 @@ use secureboot_explorer_daemon as daemon;
 static PROJECT_DIRS: LazyLock<ProjectDirs> = LazyLock::new(|| {
     ProjectDirs::from("io.github", "pineapplehunter", "Secureboot Explorer").unwrap()
 });
+
+const MIGRATOR: Migrator = sqlx::migrate!();
 
 #[derive(Clone)]
 struct ModuleHashCandidateBytes {
@@ -132,10 +137,7 @@ async fn open_module_hash_cache_pool(db_path: Option<&Path>) -> Result<SqlitePoo
         .await
         .wrap_err("Failed to connect to db")?;
 
-    sqlx::migrate!()
-        .run(&pool)
-        .await
-        .wrap_err("Failed to migrate db")?;
+    MIGRATOR.run(&pool).await.wrap_err("Failed to migrate db")?;
 
     Ok(pool)
 }
