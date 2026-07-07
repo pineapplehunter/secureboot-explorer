@@ -2,7 +2,7 @@
 
 use color_eyre::eyre::Context;
 
-extern crate secureboot_toolbox as app;
+extern crate secureboot_explorer as app;
 
 fn run_cross_reference_mode() -> color_eyre::Result<()> {
     let result = app::cross_reference_modules_blocking()?;

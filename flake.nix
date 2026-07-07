@@ -33,6 +33,7 @@
         ./nix/packages.nix
         ./tests/nixos-test.nix
         ./nix/secureboot-explorer-daemon.nix
+        ./nix/devshell.nix
       ];
     };
 }

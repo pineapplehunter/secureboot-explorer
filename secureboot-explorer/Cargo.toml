@@ -1,12 +1,8 @@
 [package]
-name = "secureboot-toolbox"
+name = "secureboot-explorer"
 version = "0.1.0"
 edition = "2024"
-default-run = "secureboot-toolbox"
-
-# [lib]
-# name = "secureboot_toolbox_lib"
-# crate-type = ["staticlib", "cdylib", "rlib"]
+default-run = "secureboot-explorer"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

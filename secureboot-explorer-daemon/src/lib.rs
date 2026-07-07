@@ -1,27 +1,148 @@
-use std::{collections::HashSet, future::pending, str::FromStr, sync::Mutex};
+use std::{
+    collections::HashSet,
+    future::pending,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    process::{Command, Stdio},
+    str::FromStr,
+    sync::{Mutex, OnceLock},
+    thread::sleep,
+    time::Duration,
+};
 
-use color_eyre::{Result, eyre::Context};
+use color_eyre::{eyre::eyre, eyre::Context, Result};
 use tss_esapi::interface_types::algorithm::HashingAlgorithm;
 use tss_esapi::tcti_ldr::{DeviceConfig, TctiNameConf};
 use tss_esapi::{structures::PcrSelectionListBuilder, structures::PcrSlot};
-use zbus::{connection, fdo, interface, message::Header};
+use tracing::{error, info};
+use zbus::{connection, fdo, interface};
 
-pub const BUS_NAME: &str = "io.github.pineapplehunter.SecurebootExplorer";
 pub const OBJECT_PATH: &str = "/io/github/pineapplehunter/SecurebootExplorer";
+pub const DAEMON_PATH_ENV: &str = "SECUREBOOT_EXPLORER_DAEMON_PATH";
+pub const SOCKET_PATH_ENV: &str = "SECUREBOOT_EXPLORER_SOCKET_PATH";
+pub const ALLOWED_GID_ENV: &str = "SECUREBOOT_EXPLORER_ALLOWED_GID";
+pub const SOCKET_DIR: &str = "/run/secureboot-explorer";
+pub const SOCKET_PATH: &str = "/run/secureboot-explorer/daemon.sock";
+
+static DAEMON_STARTED: OnceLock<()> = OnceLock::new();
+static CLIENT_CONNECTION: OnceLock<zbus::blocking::Connection> = OnceLock::new();
+
+fn resolve_binary(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join(name);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn daemon_binary() -> Result<PathBuf> {
+    std::env::var(DAEMON_PATH_ENV)
+        .map(PathBuf::from)
+        .ok()
+        .or_else(|| resolve_binary("secureboot-explorer-daemon"))
+        .ok_or_else(|| eyre!("secureboot-explorer-daemon not found in PATH"))
+}
+
+fn current_gid() -> u32 {
+    unsafe { libc::getgid() }
+}
+
+fn socket_path() -> String {
+    std::env::var(SOCKET_PATH_ENV).unwrap_or_else(|_| SOCKET_PATH.to_string())
+}
+
+fn allowed_gid() -> u32 {
+    std::env::var(ALLOWED_GID_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(current_gid)
+}
+
+fn client_connection_new() -> Result<zbus::blocking::Connection> {
+    let socket_path = socket_path();
+    let stream = std::os::unix::net::UnixStream::connect(&socket_path)
+        .wrap_err("connect to daemon socket")?;
+    zbus::blocking::connection::Builder::unix_stream(stream)
+        .p2p()
+        .build()
+        .wrap_err("build peer-to-peer connection")
+}
+
+fn client_connection() -> Result<&'static zbus::blocking::Connection> {
+    if let Some(connection) = CLIENT_CONNECTION.get() {
+        return Ok(connection);
+    }
+
+    let mut last_err = None;
+    for _ in 0..50 {
+        match client_connection_new() {
+            Ok(connection) => {
+                let _ = CLIENT_CONNECTION.set(connection);
+                return Ok(CLIENT_CONNECTION.get().expect("client connection set"));
+            }
+            Err(err) => {
+                last_err = Some(err);
+                sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| eyre!("connect to daemon socket")))
+}
+
+fn spawn_root_daemon() -> Result<()> {
+    let daemon_path = daemon_binary()?;
+    let socket_path = socket_path();
+    Command::new("pkexec")
+        .arg(daemon_path)
+        .arg("--socket-path")
+        .arg(&socket_path)
+        .arg("--allowed-gid")
+        .arg(current_gid().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .wrap_err("start SecureBoot Explorer daemon")?;
+    Ok(())
+}
+
+pub fn ensure_daemon_running() -> Result<()> {
+    if client_connection().is_ok() {
+        return Ok(());
+    }
+
+    if DAEMON_STARTED.get().is_none() {
+        spawn_root_daemon()?;
+        let _ = DAEMON_STARTED.set(());
+    }
+
+    for _ in 0..50 {
+        if client_connection().is_ok() {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(100));
+    }
+
+    Err(eyre!("daemon socket not available in time"))
+}
 
 struct SecurebootExplorerDaemon {
+    allowed_gid: u32,
     authorized_uids: Mutex<HashSet<u32>>,
 }
 
-impl Default for SecurebootExplorerDaemon {
-    fn default() -> Self {
+impl SecurebootExplorerDaemon {
+    fn new(allowed_gid: u32) -> Self {
         Self {
+            allowed_gid,
             authorized_uids: Mutex::new(HashSet::new()),
         }
     }
-}
 
-impl SecurebootExplorerDaemon {
     fn insert_authorized_uid(&self, uid: u32) -> fdo::Result<()> {
         self.authorized_uids
             .lock()
@@ -43,27 +164,33 @@ fn fdo_failed(msg: impl Into<String>) -> fdo::Error {
     fdo::Error::Failed(msg.into())
 }
 
-async fn sender_uid(connection: &zbus::Connection, header: &Header<'_>) -> fdo::Result<u32> {
-    let sender = header
-        .sender()
-        .ok_or_else(|| fdo_failed("missing D-Bus sender"))?;
-    let sender = zbus::names::BusName::try_from(sender.as_str())
-        .map_err(|e| fdo_failed(format!("invalid sender name: {e}")))?;
-    let proxy = fdo::DBusProxy::new(connection)
+async fn peer_uid(connection: &zbus::Connection) -> fdo::Result<u32> {
+    let creds = connection
+        .peer_creds()
         .await
-        .map_err(|e| fdo_failed(format!("create D-Bus proxy: {e}")))?;
-    proxy
-        .get_connection_unix_user(sender)
-        .await
-        .map_err(|e| fdo_failed(format!("resolve sender uid: {e}")))
+        .map_err(|e| fdo_failed(format!("peer credentials: {e}")))?;
+    creds
+        .unix_user_id()
+        .ok_or_else(|| fdo_failed("missing peer unix uid"))
 }
 
-async fn require_authorized(
-    daemon: &SecurebootExplorerDaemon,
-    connection: &zbus::Connection,
-    header: &Header<'_>,
-) -> fdo::Result<u32> {
-    let uid = sender_uid(connection, header).await?;
+async fn peer_has_allowed_gid(connection: &zbus::Connection, allowed_gid: u32) -> fdo::Result<()> {
+    let creds = connection
+        .peer_creds()
+        .await
+        .map_err(|e| fdo_failed(format!("peer credentials: {e}")))?;
+    let groups = creds
+        .unix_group_ids()
+        .ok_or_else(|| fdo_failed("missing peer unix gids"))?;
+    if groups.contains(&allowed_gid) {
+        Ok(())
+    } else {
+        Err(fdo::Error::AccessDenied("peer not in allowed group".into()))
+    }
+}
+
+async fn require_authorized(daemon: &SecurebootExplorerDaemon, connection: &zbus::Connection) -> fdo::Result<u32> {
+    let uid = peer_uid(connection).await?;
     if daemon.is_authorized(uid)? {
         Ok(uid)
     } else {
@@ -190,124 +317,147 @@ fn read_tpm_pcrs_raw() -> std::result::Result<Vec<(u32, Vec<u8>)>, String> {
 }
 
 pub fn authorize_client() -> Result<()> {
-    let connection = zbus::blocking::Connection::system().wrap_err("connect to system bus")?;
-    let proxy = zbus::blocking::Proxy::new(
-        &connection,
-        BUS_NAME,
-        OBJECT_PATH,
-        "io.github.pineapplehunter.SecurebootExplorer1",
-    )
-    .wrap_err("create D-Bus proxy")?;
-    let _: () = proxy.call("Authorize", &()).wrap_err("authorize daemon")?;
+    let _ = ensure_daemon_running()?;
+    let connection = client_connection()?;
+    call_authorize(connection)?;
+    Ok(())
+}
+
+fn call_authorize(connection: &zbus::blocking::Connection) -> Result<()> {
+    let reply = connection
+        .call_method(None::<()>, OBJECT_PATH, Some("io.github.pineapplehunter.SecurebootExplorer1"), "Authorize", &())
+        .wrap_err("authorize daemon")?;
+    let _: () = reply.body().deserialize().wrap_err("authorize daemon reply")?;
     Ok(())
 }
 
 pub fn read_bios_event_log_bytes() -> Result<Vec<u8>> {
-    let connection = zbus::blocking::Connection::system().wrap_err("connect to system bus")?;
-    let proxy = zbus::blocking::Proxy::new(
-        &connection,
-        BUS_NAME,
-        OBJECT_PATH,
-        "io.github.pineapplehunter.SecurebootExplorer1",
-    )
-    .wrap_err("create D-Bus proxy")?;
-    let _: () = proxy.call("Authorize", &()).wrap_err("authorize daemon")?;
-    proxy
-        .call("ReadBiosEventLog", &())
-        .wrap_err("read BIOS event log")
+    let _ = ensure_daemon_running()?;
+    let connection = client_connection()?;
+    call_authorize(connection)?;
+    let reply = connection
+        .call_method(None::<()>, OBJECT_PATH, Some("io.github.pineapplehunter.SecurebootExplorer1"), "ReadBiosEventLog", &())
+        .wrap_err("read BIOS event log")?;
+    reply.body().deserialize().wrap_err("decode BIOS event log")
 }
 
 pub fn read_ima_event_log_bytes() -> Result<(Vec<u8>, String)> {
-    let connection = zbus::blocking::Connection::system().wrap_err("connect to system bus")?;
-    let proxy = zbus::blocking::Proxy::new(
-        &connection,
-        BUS_NAME,
-        OBJECT_PATH,
-        "io.github.pineapplehunter.SecurebootExplorer1",
-    )
-    .wrap_err("create D-Bus proxy")?;
-    let _: () = proxy.call("Authorize", &()).wrap_err("authorize daemon")?;
-    proxy
-        .call("ReadImaEventLog", &())
-        .wrap_err("read IMA event log")
+    let _ = ensure_daemon_running()?;
+    let connection = client_connection()?;
+    call_authorize(connection)?;
+    let reply = connection
+        .call_method(None::<()>, OBJECT_PATH, Some("io.github.pineapplehunter.SecurebootExplorer1"), "ReadImaEventLog", &())
+        .wrap_err("read IMA event log")?;
+    reply.body().deserialize().wrap_err("decode IMA event log")
 }
 
 pub fn read_tpm_pcr_values() -> Result<Vec<(u32, Vec<u8>)>> {
-    let connection = zbus::blocking::Connection::system().wrap_err("connect to system bus")?;
-    let proxy = zbus::blocking::Proxy::new(
-        &connection,
-        BUS_NAME,
-        OBJECT_PATH,
-        "io.github.pineapplehunter.SecurebootExplorer1",
-    )
-    .wrap_err("create D-Bus proxy")?;
-    let _: () = proxy.call("Authorize", &()).wrap_err("authorize daemon")?;
-    proxy.call("ReadTpmPcrs", &()).wrap_err("read TPM PCRs")
+    let _ = ensure_daemon_running()?;
+    let connection = client_connection()?;
+    call_authorize(connection)?;
+    let reply = connection
+        .call_method(None::<()>, OBJECT_PATH, Some("io.github.pineapplehunter.SecurebootExplorer1"), "ReadTpmPcrs", &())
+        .wrap_err("read TPM PCRs")?;
+    reply.body().deserialize().wrap_err("decode TPM PCRs")
 }
 
 #[interface(name = "io.github.pineapplehunter.SecurebootExplorer1")]
 impl SecurebootExplorerDaemon {
     async fn authorize(
         &self,
-        #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> fdo::Result<()> {
-        eprintln!("authorize: start");
-        let uid = sender_uid(connection, &header).await?;
+        info!("authorize: start");
+        peer_has_allowed_gid(connection, self.allowed_gid).await?;
+        let uid = peer_uid(connection).await?;
         self.insert_authorized_uid(uid)?;
-        eprintln!("authorize: ok uid={uid}");
+        info!(uid, "authorize: ok");
         Ok(())
     }
 
     async fn read_bios_event_log(
         &self,
-        #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> fdo::Result<Vec<u8>> {
-        eprintln!("read_bios_event_log: start");
-        let _ = require_authorized(self, connection, &header).await?;
+        info!("read_bios_event_log: start");
+        let _ = require_authorized(self, connection).await?;
         let result = read_bios_event_log_raw().map_err(fdo_failed)?;
-        eprintln!("read_bios_event_log: ok {} bytes", result.len());
+        info!(bytes = result.len(), "read_bios_event_log: ok");
         Ok(result)
     }
 
     async fn read_ima_event_log(
         &self,
-        #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> fdo::Result<(Vec<u8>, String)> {
-        eprintln!("read_ima_event_log: start");
-        let _ = require_authorized(self, connection, &header).await?;
+        info!("read_ima_event_log: start");
+        let _ = require_authorized(self, connection).await?;
         let result = read_ima_event_log_raw().map_err(fdo_failed)?;
-        eprintln!("read_ima_event_log: ok {} bytes {}", result.0.len(), result.1);
+        info!(bytes = result.0.len(), algo = %result.1, "read_ima_event_log: ok");
         Ok(result)
     }
 
     async fn read_tpm_pcrs(
         &self,
-        #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> fdo::Result<Vec<(u32, Vec<u8>)>> {
-        eprintln!("read_tpm_pcrs: start");
-        let _ = require_authorized(self, connection, &header).await?;
+        info!("read_tpm_pcrs: start");
+        let _ = require_authorized(self, connection).await?;
         let result = read_tpm_pcrs_raw().map_err(fdo_failed)?;
-        eprintln!("read_tpm_pcrs: ok {} entries", result.len());
+        info!(entries = result.len(), "read_tpm_pcrs: ok");
         Ok(result)
     }
 }
 
 pub async fn run_daemon() -> Result<()> {
-    let daemon = SecurebootExplorerDaemon::default();
-    let _connection = connection::Builder::system()
-        .wrap_err("connect to system bus")?
-        .name(BUS_NAME)
-        .wrap_err("request bus name")?
-        .serve_at(OBJECT_PATH, daemon)
-        .wrap_err("export daemon object")?
-        .build()
-        .await
-        .wrap_err("build system bus connection")?;
+    std::fs::create_dir_all(SOCKET_DIR).wrap_err("create daemon socket dir")?;
+    let socket_path = socket_path().to_string();
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = tokio::net::UnixListener::bind(&socket_path).wrap_err("bind daemon socket")?;
+    let c_socket_path = std::ffi::CString::new(socket_path.clone()).wrap_err("socket path cstring")?;
+    let chown_result = unsafe { libc::chown(c_socket_path.as_ptr(), 0, allowed_gid() as libc::gid_t) };
+    if chown_result != 0 {
+        return Err(eyre!("chown daemon socket: {}", std::io::Error::last_os_error()));
+    }
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o660))
+        .wrap_err("set daemon socket permissions")?;
+
+    loop {
+        let (stream, _) = listener.accept().await.wrap_err("accept daemon peer")?;
+        tokio::spawn(serve_peer(stream, allowed_gid()));
+    }
+}
+
+async fn serve_peer(stream: tokio::net::UnixStream, allowed_gid: u32) {
+    let stream = match stream.into_std() {
+        Ok(stream) => stream,
+        Err(err) => {
+            error!(error = %err, "convert daemon peer stream");
+            return;
+        }
+    };
+
+    let guid = zbus::Guid::generate();
+    let _connection = match connection::Builder::unix_stream(stream)
+        .server(guid)
+        .and_then(|builder| {
+            builder
+                .p2p()
+                .serve_at(OBJECT_PATH, SecurebootExplorerDaemon::new(allowed_gid))
+        })
+    {
+        Ok(builder) => match builder.build().await {
+            Ok(connection) => connection,
+            Err(err) => {
+                error!(error = %err, "build peer connection");
+                return;
+            }
+        },
+        Err(err) => {
+            error!(error = %err, "configure peer server");
+            return;
+        }
+    };
 
     pending::<()>().await;
-    Ok(())
 }

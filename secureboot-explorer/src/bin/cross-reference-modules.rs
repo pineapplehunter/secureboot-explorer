@@ -1,4 +1,4 @@
-extern crate secureboot_toolbox as app;
+extern crate secureboot_explorer as app;
 
 fn main() -> color_eyre::Result<()> {
     let result = match std::env::args().nth(1) {

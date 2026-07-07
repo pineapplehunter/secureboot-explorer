@@ -4,7 +4,6 @@
   "identifier": "com.secureboot.toolbox",
   "build": {
     "frontendDist": "frontend/dist",
-    "devUrl": "http://localhost:5173",
     "beforeDevCommand": "npm run dev",
     "beforeBuildCommand": "npm run build"
   },

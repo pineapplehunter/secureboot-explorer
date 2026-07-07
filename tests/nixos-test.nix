@@ -1,7 +1,3 @@
-{ config, ... }:
-let
-  flake-config = config;
-in
 {
   perSystem = { pkgs, config, ... }: {
     checks.nixos-test =
@@ -12,7 +8,8 @@ in
             pkgs,
             ima-parser,
             bios-parser,
-            secureboot-toolbox,
+            secureboot-explorer,
+            secureboot-explorer-daemon,
             ...
           }:
           let
@@ -46,8 +43,6 @@ in
                 ...
               }:
               {
-                imports = [ flake-config.flake.nixosModules.secureboot-explorer-daemon ];
-
                 virtualisation = {
                   useBootLoader = true;
                   useEFIBoot = true;
@@ -121,14 +116,13 @@ in
                   "systemd-pcrphase.service"
                 ];
 
-                services.secureboot-explorer-daemon.enable = true;
-
                 environment.systemPackages = [
                   bios-parser
                   ima-parser
-                  secureboot-toolbox
+                  secureboot-explorer
                 ]
                 ++ (with pkgs; [
+                  dbus
                   ima-evm-utils
                   sbctl
                   swtpm
@@ -146,6 +140,7 @@ in
             testScript = ''
               import os
               import subprocess
+
               runtime_disk_image_cmd = ["${runtimeDiskImageBuilder}", machine.start_command._cmd, "${diskImagePath}"]
               runtime_disk_image_result = subprocess.run(
                   runtime_disk_image_cmd,
@@ -191,18 +186,17 @@ in
               # IMA log must exist and have entries
               machine.succeed("test -f /sys/kernel/security/integrity/ima/binary_runtime_measurements")
 
-              # === Goal 1: daemon must work through busctl ===
+              machine.succeed("mkdir -p /run/secureboot-explorer")
+              machine.succeed("${secureboot-explorer-daemon}/bin/secureboot-explorer-daemon --socket-path /run/secureboot-explorer/daemon.sock --allowed-gid 0 >/tmp/secureboot-toolbox-daemon.log 2>&1 &")
+              machine.wait_until_succeeds("test -S /run/secureboot-explorer/daemon.sock")
 
-              machine.wait_until_succeeds("busctl --system call io.github.pineapplehunter.SecurebootExplorer /io/github/pineapplehunter/SecurebootExplorer io.github.pineapplehunter.SecurebootExplorer1 Authorize")
+              # === Goal 1: daemon-backed app must work over p2p socket ===
 
-              bios_daemon_output = machine.succeed("busctl --system call io.github.pineapplehunter.SecurebootExplorer /io/github/pineapplehunter/SecurebootExplorer io.github.pineapplehunter.SecurebootExplorer1 ReadBiosEventLog")
-              assert bios_daemon_output.strip(), "daemon returned an empty BIOS event log"
-
-              ima_daemon_output = machine.succeed("busctl --system call io.github.pineapplehunter.SecurebootExplorer /io/github/pineapplehunter/SecurebootExplorer io.github.pineapplehunter.SecurebootExplorer1 ReadImaEventLog")
-              assert "sha" in ima_daemon_output, f"daemon did not return an IMA hash algorithm: {ima_daemon_output}"
-
-              pcr_daemon_output = machine.succeed("busctl --system call io.github.pineapplehunter.SecurebootExplorer /io/github/pineapplehunter/SecurebootExplorer io.github.pineapplehunter.SecurebootExplorer1 ReadTpmPcrs")
-              assert pcr_daemon_output.strip(), "daemon returned empty PCR data"
+              xref_status, xref_output = machine.execute("cross-reference-modules 2>&1 | tee /tmp/secureboot-toolbox-xref.json")
+              machine.copy_from_machine("/tmp/secureboot-toolbox-xref.json")
+              assert xref_status == 0, f"cross-reference-modules failed: {xref_output}"
+              assert '"measured_and_loaded":["' in xref_output, f"expected at least one measured and loaded module, got: {xref_output}"
+              assert '"hash_verified":[{' in xref_output, f"expected at least one verified module hash, got: {xref_output}"
 
               # === Verify parsers are installed ===
               machine.succeed("bios-parser --help 2>&1 | grep -q 'bios-parser'")
@@ -216,13 +210,6 @@ in
               for line in ima_lines[:5]:
                   assert "PCR=" in line, f"IMA entry missing PCR: {line}"
                   assert "sha" in line or "im" in line, f"IMA entry missing digest/template: {line}"
-
-              # === Goal 2: cross-reference must work through the daemon-backed app ===
-
-              xref_output = machine.succeed("cross-reference-modules 2>&1 | tee /tmp/secureboot-toolbox-xref.json")
-              machine.copy_from_machine("/tmp/secureboot-toolbox-xref.json")
-              assert '"measured_and_loaded":["' in xref_output, f"expected at least one measured and loaded module, got: {xref_output}"
-              assert '"hash_verified":[{' in xref_output, f"expected at least one verified module hash, got: {xref_output}"
 
               if machine.succeed("test -e /sys/kernel/security/tpm0/binary_bios_measurements && echo yes || echo no").strip() == "yes":
                   bios_output = machine.succeed("bios-parser /sys/kernel/security/tpm0/binary_bios_measurements 2>&1")
@@ -240,7 +227,8 @@ in
           inherit (config.packages)
             bios-parser
             ima-parser
-            secureboot-toolbox
+            secureboot-explorer
+            secureboot-explorer-daemon
             ;
         };
   };

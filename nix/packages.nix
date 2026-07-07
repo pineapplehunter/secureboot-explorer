@@ -3,9 +3,11 @@
     { config, pkgs, ... }:
     let
       frontend = pkgs.buildNpmPackage {
-        pname = (pkgs.lib.fromTOML (pkgs.lib.readFile ../explorer-tauri/Cargo.toml)).package.name;
-        version = (pkgs.lib.fromTOML (pkgs.lib.readFile ../explorer-tauri/Cargo.toml)).package.version;
-        src = ../explorer-tauri/frontend;
+        pname =
+          (pkgs.lib.fromTOML (pkgs.lib.readFile ../secureboot-explorer/Cargo.toml)).package.name
+          + "-frontend";
+        version = (pkgs.lib.fromTOML (pkgs.lib.readFile ../secureboot-explorer/Cargo.toml)).package.version;
+        src = ../secureboot-explorer/frontend;
         npmDepsHash = "sha256-m28XxuhIPAAiCAgrQenWv50ezraNpCmvTcURCn0Gc1E=";
 
         installPhase = ''
@@ -25,7 +27,7 @@
           ../Cargo.lock
           ../bios-parser
           ../ima-parser
-          ../explorer-tauri
+          ../secureboot-explorer
           ../secureboot-explorer-daemon
           ../binary_bios_measurements
           ../binary_runtime_measurements
@@ -95,13 +97,13 @@
           doCheck = true;
         };
 
-        secureboot-toolbox = pkgs.rustPlatform.buildRustPackage {
-          pname = (pkgs.lib.fromTOML (pkgs.lib.readFile ../explorer-tauri/Cargo.toml)).package.name;
-          version = (pkgs.lib.fromTOML (pkgs.lib.readFile ../explorer-tauri/Cargo.toml)).package.version;
+        secureboot-explorer = pkgs.rustPlatform.buildRustPackage {
+          pname = (pkgs.lib.fromTOML (pkgs.lib.readFile ../secureboot-explorer/Cargo.toml)).package.name;
+          version = (pkgs.lib.fromTOML (pkgs.lib.readFile ../secureboot-explorer/Cargo.toml)).package.version;
           inherit src;
           cargoLock.lockFile = ../Cargo.lock;
           preBuild = ''
-            ln -sfn ${frontend}/dist explorer-tauri/frontend/dist
+            ln -sfn ${frontend}/dist secureboot-explorer/frontend/dist
           '';
           doCheck = true;
           nativeBuildInputs = [
@@ -115,10 +117,26 @@
             pkgs.openssl
             pkgs.sqlite
           ];
-          buildAndTestSubdir = "explorer-tauri";
+          buildAndTestSubdir = "secureboot-explorer";
         };
 
-        default = config.packages.secureboot-toolbox;
+        default = pkgs.symlinkJoin {
+          name = "secureboot-toolbox";
+          paths = [ config.packages.secureboot-explorer ];
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+
+          postBuild = ''
+            wrapProgram "$out/bin/secureboot-explorer" \
+              --prefix PATH : ${
+                pkgs.lib.makeBinPath [
+                  pkgs.dbus
+                  config.packages.secureboot-explorer-daemon
+                ]
+              }
+          '';
+
+          meta.mainProgram = "secureboot-explorer";
+        };
       };
     };
 }

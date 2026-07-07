@@ -188,26 +188,26 @@
             <span class="text-green-200">No loaded modules were skipped.</span>
           {/if}
         </div>
-        <div class="grid grid-cols-3 gap-2 text-center">
-          <div class="rounded border border-green-700/50 bg-green-950/30 p-2">
-            <p class="text-lg font-semibold text-green-300">{xref.measured_and_loaded.length}</p>
-            <p class="text-xs text-green-100">Measured & Loaded</p>
+          <div class="grid grid-cols-3 gap-2 text-center">
+            <div class="rounded border border-green-700/50 bg-green-950/30 p-2">
+              <p class="text-lg font-semibold text-green-300">{xref.measured_and_loaded.length}</p>
+              <p class="xref-status-good text-xs">Measured & Loaded</p>
+            </div>
+            <div class="rounded border border-red-700/50 bg-red-950/30 p-2">
+              <p class="text-lg font-semibold text-red-300">{xref.loaded_not_measured.length}</p>
+              <p class="xref-status-bad text-xs">Not in IMA Log</p>
+            </div>
+            <div class="rounded border border-yellow-700/50 bg-yellow-950/30 p-2">
+              <p class="text-lg font-semibold text-yellow-300">{xref.measured_not_loaded.length}</p>
+              <p class="xref-status-warn text-xs">Not Loaded</p>
+            </div>
           </div>
-          <div class="rounded border border-red-700/50 bg-red-950/30 p-2">
-            <p class="text-lg font-semibold text-red-300">{xref.loaded_not_measured.length}</p>
-            <p class="text-xs text-red-100">Not in IMA Log</p>
-          </div>
-          <div class="rounded border border-yellow-700/50 bg-yellow-950/30 p-2">
-            <p class="text-lg font-semibold text-yellow-300">{xref.measured_not_loaded.length}</p>
-            <p class="text-xs text-yellow-100">Not Loaded</p>
-          </div>
-        </div>
 
         <details class="rounded border border-gray-700 bg-gray-900/70 p-2">
           <summary class="cursor-pointer text-xs font-semibold text-gray-200">Module Lists</summary>
           <div class="mt-2 grid gap-2 text-xs md:grid-cols-3">
             <div class="rounded bg-gray-950/70 p-2">
-              <p class="mb-1 font-semibold text-green-300">Measured & Loaded</p>
+              <p class="xref-status-good mb-1 font-semibold">Measured & Loaded</p>
               <div class="max-h-40 space-y-1 overflow-y-auto pr-1 text-gray-300">
                 {#if xref.measured_and_loaded.length === 0}
                   <p class="text-gray-500">none</p>
@@ -219,7 +219,7 @@
               </div>
             </div>
             <div class="rounded bg-gray-950/70 p-2">
-              <p class="mb-1 font-semibold text-red-300">Loaded but Not in IMA Log</p>
+              <p class="xref-status-bad mb-1 font-semibold">Loaded but Not in IMA Log</p>
               <div class="max-h-40 space-y-1 overflow-y-auto pr-1 text-gray-300">
                 {#if xref.loaded_not_measured.length === 0}
                   <p class="text-gray-500">none</p>
@@ -231,7 +231,7 @@
               </div>
             </div>
             <div class="rounded bg-gray-950/70 p-2">
-              <p class="mb-1 font-semibold text-yellow-300">Measured but Not Loaded</p>
+              <p class="xref-status-warn mb-1 font-semibold">Measured but Not Loaded</p>
               <div class="max-h-40 space-y-1 overflow-y-auto pr-1 text-gray-300">
                 {#if xref.measured_not_loaded.length === 0}
                   <p class="text-gray-500">none</p>

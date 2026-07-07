@@ -14,6 +14,9 @@ path = "src/bin/secureboot-explorer-daemon.rs"
 [dependencies]
 color-eyre = "0.6.5"
 ima-parser = { path = "../ima-parser" }
+libc = "0.2"
 tss-esapi = "7"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-zbus = "5"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+zbus = { version = "5", features = ["p2p"] }

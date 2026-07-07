@@ -73,6 +73,30 @@ body.theme-light .text-fuchsia-200 {
   color: #1f2937;
 }
 
+body.theme-dark .xref-status-good {
+  @apply text-green-200;
+}
+
+body.theme-dark .xref-status-bad {
+  @apply text-red-200;
+}
+
+body.theme-dark .xref-status-warn {
+  @apply text-yellow-200;
+}
+
+body.theme-light .xref-status-good {
+  color: #166534;
+}
+
+body.theme-light .xref-status-bad {
+  color: #b91c1c;
+}
+
+body.theme-light .xref-status-warn {
+  color: #a16207;
+}
+
 body.theme-light .shadow-black\/30 {
   box-shadow: 0 16px 40px rgb(15 23 42 / 0.12);
 }
