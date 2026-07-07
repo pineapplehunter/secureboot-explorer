@@ -9,25 +9,15 @@ use std::{
 use bios_parser::parse_boot_log;
 use directories::ProjectDirs;
 use ima_parser::{decode_template_data, parse_all_entries, skip_kexec_header};
-use sqlx::{Row, SqlitePool};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use tss_esapi::abstraction::nv;
+use sqlx::{Row, SqlitePool};
 use tss_esapi::attributes::SessionAttributesBuilder;
 use tss_esapi::constants::SessionType;
-use tss_esapi::handles::NvIndexTpmHandle;
-use tss_esapi::interface_types::algorithm::{HashingAlgorithm, RsaSchemeAlgorithm};
-use tss_esapi::interface_types::ecc::EccCurve;
-use tss_esapi::interface_types::key_bits::RsaKeyBits;
-use tss_esapi::interface_types::resource_handles::{Hierarchy, NvAuth};
-use tss_esapi::structures::{
-    Attest, AttestInfo, Data, Digest, HashScheme, PcrSelectionListBuilder, PcrSlot, Public,
-    RsaExponent, RsaScheme, Signature, SignatureScheme, SymmetricDefinition,
-};
+use tss_esapi::interface_types::algorithm::HashingAlgorithm;
+use tss_esapi::interface_types::resource_handles::Hierarchy;
+use tss_esapi::structures::{Attest, AttestInfo, Digest, Public, Signature, SymmetricDefinition};
 use tss_esapi::tcti_ldr::{DeviceConfig, TctiNameConf};
-use tss_esapi::traits::{Marshall, UnMarshall};
-use tss_esapi::utils::{
-    create_unrestricted_signing_ecc_public, create_unrestricted_signing_rsa_public,
-};
+use tss_esapi::traits::UnMarshall;
 
 use crate::{
     Entry, HashResult, HashSkipped, ModuleHashCandidate, ModuleHashCandidates,
@@ -39,8 +29,8 @@ use color_eyre::{
 };
 use secureboot_explorer_daemon as daemon;
 
-use sha2::digest::Digest as DigestTrait;
 use flate2::read::GzDecoder;
+use sha2::digest::Digest as DigestTrait;
 use xz2::read::XzDecoder;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
@@ -158,7 +148,9 @@ fn hash_file(path: &Path, algo_name: &str) -> Result<Vec<u8>> {
         "sha3-256" => hash_reader(reader, sha3::Sha3_256::new()),
         "sha3-384" => hash_reader(reader, sha3::Sha3_384::new()),
         "sha3-512" => hash_reader(reader, sha3::Sha3_512::new()),
-        _ => Err(eyre!("hash algorithm {algo_name} not supported for verification")),
+        _ => Err(eyre!(
+            "hash algorithm {algo_name} not supported for verification"
+        )),
     }
 }
 
@@ -177,7 +169,11 @@ fn hash_compressed_file(path: &Path, algo_name: &str) -> Result<Option<Vec<u8>>>
         "sha3-256" => hash_reader(reader, sha3::Sha3_256::new())?,
         "sha3-384" => hash_reader(reader, sha3::Sha3_384::new())?,
         "sha3-512" => hash_reader(reader, sha3::Sha3_512::new())?,
-        _ => return Err(eyre!("hash algorithm {algo_name} not supported for verification")),
+        _ => {
+            return Err(eyre!(
+                "hash algorithm {algo_name} not supported for verification"
+            ));
+        }
     }))
 }
 
@@ -215,8 +211,15 @@ impl ModuleHashCache {
         compressed_digest: &[u8],
         decompressed_digest: Option<&[u8]>,
     ) -> Result<()> {
-        module_hash_cache_store(&self.pool, release, algo, path, compressed_digest, decompressed_digest)
-            .await
+        module_hash_cache_store(
+            &self.pool,
+            release,
+            algo,
+            path,
+            compressed_digest,
+            decompressed_digest,
+        )
+        .await
     }
 }
 
@@ -341,6 +344,25 @@ fn log_tauri_command_error(command: &str, err: &str) {
 
 fn log_tauri_command_report(command: &str, err: &color_eyre::Report) {
     tracing::error!(command, error = ?err, "tauri command failed");
+}
+
+async fn run_blocking_tauri_command<T, F>(command: &'static str, f: F) -> std::result::Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    match tauri::async_runtime::spawn_blocking(f).await {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(err)) => {
+            log_tauri_command_report(command, &err);
+            Err(err.to_string())
+        }
+        Err(err) => {
+            let message = format!("{command} task failed: {err}");
+            log_tauri_command_error(command, &message);
+            Err(message)
+        }
+    }
 }
 
 fn xref_fingerprint(proc_modules: &str, ima_data: &[u8]) -> String {
@@ -519,39 +541,35 @@ async fn module_hash_cache_store(
 }
 
 #[tauri::command]
-pub fn load_uefi_log() -> std::result::Result<Vec<Entry>, String> {
-    let result: std::result::Result<Vec<Entry>, String> = (|| {
-        let data = daemon::read_bios_event_log_bytes().map_err(|e| format!("BIOS log: {e}"))?;
-        let (_remaining, parsed) = parse_boot_log(&data).map_err(|e| format!("BIOS parse: {e}"))?;
-        let entries: Vec<Entry> = parsed
-            .iter()
-            .map(|e| {
-                let detail = format!("{e}").replace('\0', " ");
-                let raw = detail.lines().next().unwrap_or("");
-                let label = if let Some((pcr_part, rest)) = raw.split_once("  ") {
-                    let typ = rest
-                        .split_once("(")
-                        .and_then(|(t, _)| t.strip_prefix("type="))
-                        .unwrap_or(rest);
-                    let s = format!("{pcr_part} {typ}");
-                    s.chars().take(60).collect()
-                } else {
-                    raw.chars().take(60).collect()
-                };
-                Entry {
-                    label,
-                    detail,
-                    digest: String::new(),
-                }
-            })
-            .collect();
-        Ok::<Vec<Entry>, String>(entries)
-    })();
+pub async fn load_uefi_log() -> std::result::Result<Vec<Entry>, String> {
+    run_blocking_tauri_command("load_uefi_log", load_uefi_log_impl).await
+}
 
-    if let Err(ref err) = result {
-        log_tauri_command_error("load_uefi_log", err);
-    }
-    result
+fn load_uefi_log_impl() -> Result<Vec<Entry>> {
+    let data = daemon::read_bios_event_log_bytes().wrap_err("BIOS log")?;
+    let (_remaining, parsed) = parse_boot_log(&data).map_err(|e| eyre!("BIOS parse: {e}"))?;
+    Ok(parsed
+        .iter()
+        .map(|e| {
+            let detail = format!("{e}").replace('\0', " ");
+            let raw = detail.lines().next().unwrap_or("");
+            let label = if let Some((pcr_part, rest)) = raw.split_once("  ") {
+                let typ = rest
+                    .split_once("(")
+                    .and_then(|(t, _)| t.strip_prefix("type="))
+                    .unwrap_or(rest);
+                let s = format!("{pcr_part} {typ}");
+                s.chars().take(60).collect()
+            } else {
+                raw.chars().take(60).collect()
+            };
+            Entry {
+                label,
+                detail,
+                digest: String::new(),
+            }
+        })
+        .collect())
 }
 
 fn detect_ima_hash_algorithm() -> ima_parser::HashAlgorithm {
@@ -653,10 +671,14 @@ fn read_ima_measurement_data() -> Result<(Vec<u8>, String)> {
 
 #[tracing::instrument(skip_all)]
 #[tauri::command]
-pub fn load_ima_log() -> Vec<Entry> {
-    let (data, algo_name) = read_ima_measurement_data().unwrap();
+pub async fn load_ima_log() -> std::result::Result<Vec<Entry>, String> {
+    run_blocking_tauri_command("load_ima_log", load_ima_log_impl).await
+}
+
+fn load_ima_log_impl() -> Result<Vec<Entry>> {
+    let (data, algo_name) = read_ima_measurement_data()?;
     tracing::info!(bytes = data.len(), algo = %algo_name, "read IMA log");
-    let (algo, parsed) = parse_ima_entries(&data, Some(&algo_name)).unwrap();
+    let (algo, parsed) = parse_ima_entries(&data, Some(&algo_name))?;
     tracing::info!(%algo, count = parsed.len(), "using IMA hash algorithm");
     let entries: Vec<Entry> = parsed
         .iter()
@@ -710,19 +732,19 @@ pub fn load_ima_log() -> Vec<Entry> {
     if entries.is_empty() {
         tracing::warn!("IMA log parsed to zero entries");
     }
-    entries
+    Ok(entries)
 }
 
 #[cfg(test)]
 const IMA_BINARY_MEASUREMENT_PATH: &str =
     "/sys/kernel/security/integrity/ima/binary_runtime_measurements";
 
-fn make_context() -> std::result::Result<tss_esapi::Context, String> {
+fn make_context() -> Result<tss_esapi::Context> {
     use std::str::FromStr;
     let conf = TctiNameConf::from_environment_variable().unwrap_or(TctiNameConf::Device(
-        DeviceConfig::from_str("/dev/tpmrm0").unwrap(),
+        DeviceConfig::from_str("/dev/tpmrm0").wrap_err("device config")?,
     ));
-    let mut context = tss_esapi::Context::new(conf).map_err(|e| format!("TPM init: {e}"))?;
+    let mut context = tss_esapi::Context::new(conf).wrap_err("TPM init")?;
 
     let session = context
         .start_auth_session(
@@ -733,8 +755,8 @@ fn make_context() -> std::result::Result<tss_esapi::Context, String> {
             SymmetricDefinition::AES_256_CFB,
             HashingAlgorithm::Sha256,
         )
-        .map_err(|e| format!("start auth session: {e}"))?
-        .ok_or("start_auth_session returned None")?;
+        .wrap_err("start auth session")?
+        .ok_or_else(|| eyre!("start_auth_session returned None"))?;
 
     let (sess_attrs, sess_mask) = SessionAttributesBuilder::new()
         .with_decrypt(true)
@@ -742,225 +764,90 @@ fn make_context() -> std::result::Result<tss_esapi::Context, String> {
         .build();
     context
         .tr_sess_set_attributes(session, sess_attrs, sess_mask)
-        .map_err(|e| format!("set session attrs: {e}"))?;
+        .wrap_err("set session attrs")?;
 
     context.set_sessions((Some(session), None, None));
     Ok(context)
 }
 
-fn build_ak_public(key_type: &str) -> std::result::Result<Public, String> {
-    match key_type {
-        "rsa2048" => create_unrestricted_signing_rsa_public(
-            RsaScheme::create(RsaSchemeAlgorithm::RsaSsa, Some(HashingAlgorithm::Sha256))
-                .map_err(|e| format!("create RSA scheme: {e}"))?,
-            RsaKeyBits::Rsa2048,
-            RsaExponent::default(),
-        )
-        .map_err(|e| format!("create key template: {e}")),
-        "rsa3072" => create_unrestricted_signing_rsa_public(
-            RsaScheme::create(RsaSchemeAlgorithm::RsaSsa, Some(HashingAlgorithm::Sha256))
-                .map_err(|e| format!("create RSA scheme: {e}"))?,
-            RsaKeyBits::Rsa3072,
-            RsaExponent::default(),
-        )
-        .map_err(|e| format!("create key template: {e}")),
-        "rsa4096" => create_unrestricted_signing_rsa_public(
-            RsaScheme::create(RsaSchemeAlgorithm::RsaSsa, Some(HashingAlgorithm::Sha256))
-                .map_err(|e| format!("create RSA scheme: {e}"))?,
-            RsaKeyBits::Rsa4096,
-            RsaExponent::default(),
-        )
-        .map_err(|e| format!("create key template: {e}")),
-        "ecc256" => create_unrestricted_signing_ecc_public(
-            tss_esapi::structures::EccScheme::EcDsa(HashScheme::new(HashingAlgorithm::Sha256)),
-            EccCurve::NistP256,
-        )
-        .map_err(|e| format!("create key template: {e}")),
-        "ecc384" => create_unrestricted_signing_ecc_public(
-            tss_esapi::structures::EccScheme::EcDsa(HashScheme::new(HashingAlgorithm::Sha384)),
-            EccCurve::NistP384,
-        )
-        .map_err(|e| format!("create key template: {e}")),
-        "ecc521" => create_unrestricted_signing_ecc_public(
-            tss_esapi::structures::EccScheme::EcDsa(HashScheme::new(HashingAlgorithm::Sha512)),
-            EccCurve::NistP521,
-        )
-        .map_err(|e| format!("create key template: {e}")),
-        other => Err(format!("unsupported key type: {other}")),
-    }
+#[tauri::command]
+pub async fn read_tpm_pcrs() -> std::result::Result<Vec<Entry>, String> {
+    run_blocking_tauri_command("read_tpm_pcrs", read_tpm_pcrs_impl).await
 }
 
-fn parse_algo(s: &str) -> std::result::Result<HashingAlgorithm, String> {
-    match s.to_lowercase().as_str() {
-        "sha1" => Ok(HashingAlgorithm::Sha1),
-        "sha256" => Ok(HashingAlgorithm::Sha256),
-        "sha384" => Ok(HashingAlgorithm::Sha384),
-        "sha512" => Ok(HashingAlgorithm::Sha512),
-        "sm3_256" => Ok(HashingAlgorithm::Sm3_256),
-        other => Err(format!("unsupported algorithm: {other}")),
-    }
+fn read_tpm_pcrs_impl() -> Result<Vec<Entry>> {
+    let pcrs = daemon::read_tpm_pcr_values().wrap_err("TPM PCRs")?;
+    Ok(pcrs
+        .into_iter()
+        .map(|(pcr_index, digest)| Entry {
+            label: format!("PCR {pcr_index}"),
+            detail: format!("PCR {pcr_index}: {}", hex(&digest)),
+            digest: String::new(),
+        })
+        .collect())
 }
 
 #[tauri::command]
-pub fn read_tpm_pcrs() -> std::result::Result<Vec<Entry>, String> {
-    let result: std::result::Result<Vec<Entry>, String> = (|| {
-        let pcrs = daemon::read_tpm_pcr_values().map_err(|e| format!("TPM PCRs: {e}"))?;
-        let entries = pcrs
-            .into_iter()
-            .map(|(pcr_index, digest)| Entry {
-                label: format!("PCR {pcr_index}"),
-                detail: format!("PCR {pcr_index}: {}", hex(&digest)),
-                digest: String::new(),
-            })
-            .collect();
-        Ok::<Vec<Entry>, String>(entries)
-    })();
+pub async fn save_ak(key_type: String) -> std::result::Result<String, String> {
+    run_blocking_tauri_command("save_ak", move || save_ak_impl(key_type)).await
+}
 
-    if let Err(ref err) = result {
-        log_tauri_command_error("read_tpm_pcrs", err);
-    }
-    result
+fn save_ak_impl(key_type: String) -> Result<String> {
+    let bytes = daemon::save_ak(key_type).wrap_err("save AK public")?;
+
+    let dir = PROJECT_DIRS.data_dir();
+    std::fs::create_dir_all(dir).wrap_err("create dir")?;
+    let path = dir.join("ak.bin");
+    std::fs::write(&path, &bytes).wrap_err("write AK file")?;
+
+    Ok(format!("AK saved to {}", path.display()))
 }
 
 #[tauri::command]
-pub fn save_ak(key_type: String) -> std::result::Result<String, String> {
-    let result = (|| {
-        let mut context = make_context()?;
-        let key_public = build_ak_public(&key_type)?;
-
-        let result = context
-            .create_primary(Hierarchy::Owner, key_public, None, None, None, None)
-            .map_err(|e| format!("create primary: {e}"))?;
-
-        let bytes = result
-            .out_public
-            .marshall()
-            .map_err(|e| format!("marshall public: {e}"))?;
-
-        let dir = PROJECT_DIRS.data_dir();
-        std::fs::create_dir_all(dir).map_err(|e| format!("create dir: {e}"))?;
-        let path = dir.join("ak.bin");
-        std::fs::write(&path, &bytes).map_err(|e| format!("write AK file: {e}"))?;
-
-        Ok::<String, String>(format!("AK saved to {}", path.display()))
-    })();
-
-    if let Err(ref err) = result {
-        log_tauri_command_error("save_ak", err);
-    }
-    result
-}
-
-#[tauri::command]
-pub fn create_tpm_quote(
+pub async fn create_tpm_quote(
     nonce: String,
     alg: String,
     key_type: String,
 ) -> std::result::Result<String, String> {
-    let result = (|| {
-        use std::io::Write;
-        use std::time::{SystemTime, UNIX_EPOCH};
+    run_blocking_tauri_command("create_tpm_quote", move || create_tpm_quote_impl(nonce, alg, key_type)).await
+}
 
-        let mut context = make_context()?;
-        let algo = parse_algo(&alg)?;
+fn create_tpm_quote_impl(nonce: String, alg: String, key_type: String) -> Result<String> {
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-        let ak_path = PROJECT_DIRS.data_dir().join("ak.bin");
-        let key_public = if ak_path.exists() {
-            let data = std::fs::read(&ak_path).map_err(|e| format!("read AK file: {e}"))?;
-            Public::unmarshall(&data).map_err(|e| format!("unmarshall AK public: {e}"))?
-        } else {
-            let pub_key = build_ak_public(&key_type)?;
-            std::fs::create_dir_all(ak_path.parent().unwrap())
-                .map_err(|e| format!("create dir: {e}"))?;
-            let result = context
-                .create_primary(Hierarchy::Owner, pub_key, None, None, None, None)
-                .map_err(|e| format!("create primary: {e}"))?;
-            let bytes = result
-                .out_public
-                .marshall()
-                .map_err(|e| format!("marshall public: {e}"))?;
-            std::fs::write(&ak_path, &bytes).map_err(|e| format!("write AK file: {e}"))?;
-            result.out_public
-        };
+    let ak_path = PROJECT_DIRS.data_dir().join("ak.bin");
+    let key_public = if ak_path.exists() {
+        std::fs::read(&ak_path).wrap_err("read AK file")?
+    } else {
+        let bytes = daemon::save_ak(key_type).wrap_err("fetch AK public for quote")?;
+        std::fs::create_dir_all(ak_path.parent().unwrap()).wrap_err("create dir")?;
+        std::fs::write(&ak_path, &bytes).wrap_err("write AK file")?;
+        bytes
+    };
 
-        let key_result = context
-            .create_primary(Hierarchy::Owner, key_public, None, None, None, None)
-            .map_err(|e| format!("create primary: {e}"))?;
+    let (qualifying_data, attest_bytes, sig_bytes) =
+        daemon::create_tpm_quote(key_public, nonce, alg).wrap_err("create TPM quote")?;
 
-        let slots: Vec<PcrSlot> = (0..24)
-            .map(|i| PcrSlot::try_from(1u32 << i).unwrap())
-            .collect();
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let out_dir = PROJECT_DIRS.data_dir();
+    std::fs::create_dir_all(out_dir).wrap_err("create dir")?;
+    let quote_path = out_dir.join(format!("quote-{timestamp}.txt"));
 
-        let selection = PcrSelectionListBuilder::new()
-            .with_selection(algo, &slots)
-            .build()
-            .map_err(|e| format!("PCR selection: {e}"))?;
+    let mut file = std::fs::File::create(&quote_path).wrap_err("create quote file")?;
+    writeln!(file, "qualifying_data: {}", hex(&qualifying_data)).wrap_err("write qualifying data")?;
+    writeln!(file, "attestation: {}", hex(&attest_bytes)).wrap_err("write attestation")?;
+    writeln!(file, "signature: {}", hex(&sig_bytes)).wrap_err("write signature")?;
 
-        let nonce_default = vec![0xFF; 16];
-        let qualifying_data = if nonce.is_empty() {
-            nonce_default.clone()
-        } else {
-            let hex_str = nonce.replace(' ', "");
-            if !hex_str.len().is_multiple_of(2) {
-                return Err("nonce hex must have even length".into());
-            }
-            (0..hex_str.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&hex_str[i..i + 2], 16))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("invalid nonce hex: {e}"))?
-        };
-        let data =
-            Data::try_from(qualifying_data.clone()).map_err(|e| format!("qualifying data: {e}"))?;
-
-        let (attest, signature) = context
-            .quote(
-                key_result.key_handle,
-                data,
-                SignatureScheme::Null,
-                selection,
-            )
-            .map_err(|e| format!("quote: {e}"))?;
-
-        let attest_bytes = attest
-            .marshall()
-            .map_err(|e| format!("marshall attest: {e}"))?;
-        let sig_bytes = signature
-            .marshall()
-            .map_err(|e| format!("marshall sig: {e}"))?;
-
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let out_dir = PROJECT_DIRS.data_dir();
-        std::fs::create_dir_all(out_dir).map_err(|e| format!("create dir: {e}"))?;
-        let quote_path = out_dir.join(format!("quote-{timestamp}.txt"));
-
-        let mut file =
-            std::fs::File::create(&quote_path).map_err(|e| format!("create quote file: {e}"))?;
-        writeln!(file, "qualifying_data: {}", hex(&qualifying_data))
-            .map_err(|e| format!("write qualifying data: {e}"))?;
-        writeln!(file, "attestation: {}", hex(&attest_bytes))
-            .map_err(|e| format!("write attestation: {e}"))?;
-        writeln!(file, "signature: {}", hex(&sig_bytes))
-            .map_err(|e| format!("write signature: {e}"))?;
-
-        let display = format!(
-            "Nonce: {}\n\nAttestation ({} bytes): {}\nSignature ({} bytes): {}",
-            hex(&qualifying_data),
-            attest_bytes.len(),
-            hex(&attest_bytes),
-            sig_bytes.len(),
-            hex(&sig_bytes),
-        );
-        Ok::<String, String>(format!("{display}\n\nSaved to: {}", quote_path.display()))
-    })();
-
-    if let Err(ref err) = result {
-        log_tauri_command_error("create_tpm_quote", err);
-    }
-    result
+    let display = format!(
+        "Nonce: {}\n\nAttestation ({} bytes): {}\nSignature ({} bytes): {}",
+        hex(&qualifying_data),
+        attest_bytes.len(),
+        hex(&attest_bytes),
+        sig_bytes.len(),
+        hex(&sig_bytes),
+    );
+    Ok(format!("{display}\n\nSaved to: {}", quote_path.display()))
 }
 
 fn quote_field<'a>(quote_text: &'a str, name: &str) -> Option<&'a str> {
@@ -987,17 +874,11 @@ fn signature_hash_algorithm(signature: &Signature) -> Result<HashingAlgorithm> {
 }
 
 #[tauri::command]
-pub fn verify_tpm_quote(
+pub async fn verify_tpm_quote(
     quote_text: String,
     expected_nonce: String,
 ) -> std::result::Result<String, String> {
-    match verify_tpm_quote_impl(quote_text, expected_nonce) {
-        Ok(result) => Ok(result),
-        Err(err) => {
-            log_tauri_command_report("verify_tpm_quote", &err);
-            Err(err.to_string())
-        }
-    }
+    run_blocking_tauri_command("verify_tpm_quote", move || verify_tpm_quote_impl(quote_text, expected_nonce)).await
 }
 pub fn verify_tpm_quote_impl(quote_text: String, expected_nonce: String) -> Result<String> {
     let qualifying_data = quote_field(&quote_text, "qualifying_data")
@@ -1044,7 +925,7 @@ pub fn verify_tpm_quote_impl(quote_text: String, expected_nonce: String) -> Resu
     let ak_data = std::fs::read(&ak_path)
         .wrap_err_with(|| format!("read AK public {}", ak_path.display()))?;
     let ak_public = Public::unmarshall(&ak_data).wrap_err("unmarshall AK public")?;
-    let mut context = make_context().map_err(|e| eyre!("{e}"))?;
+    let mut context = make_context()?;
     let key_handle = context
         .load_external_public(ak_public, Hierarchy::Owner)
         .wrap_err("load AK public")?;
@@ -1062,27 +943,63 @@ pub fn verify_tpm_quote_impl(quote_text: String, expected_nonce: String) -> Resu
 }
 
 #[tauri::command]
-pub fn read_ek_cert() -> std::result::Result<String, String> {
-    let result = (|| {
-        use std::str::FromStr;
-        let conf = TctiNameConf::from_environment_variable().unwrap_or(TctiNameConf::Device(
-            DeviceConfig::from_str("/dev/tpmrm0").unwrap(),
-        ));
-        let mut context = tss_esapi::Context::new(conf).map_err(|e| format!("TPM init: {e}"))?;
+pub async fn read_ek_cert() -> std::result::Result<String, String> {
+    run_blocking_tauri_command("read_ek_cert", read_ek_cert_impl).await
+}
 
-        let nv_index =
-            NvIndexTpmHandle::new(0x01C00002).map_err(|e| format!("NvIndexTpmHandle: {e}"))?;
+fn read_ek_cert_impl() -> Result<String> {
+    let certs = daemon::read_ek_cert().wrap_err("EK cert")?;
+    Ok(format_ek_cert_bundle(&certs))
+}
 
-        let data = nv::read_full(&mut context, NvAuth::Owner, nv_index)
-            .map_err(|e| format!("NV read EK cert: {e}"))?;
+fn format_ek_cert_bundle(certs: &[(u32, Vec<u8>)]) -> String {
+    certs
+        .iter()
+        .map(|(index, der)| {
+            format!(
+                "NV index 0x{index:08x}\n{}",
+                pem_encode("CERTIFICATE", der)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
-        Ok::<String, String>(hex(&data))
-    })();
-
-    if let Err(ref err) = result {
-        log_tauri_command_error("read_ek_cert", err);
+fn pem_encode(label: &str, data: &[u8]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("-----BEGIN {label}-----\n"));
+    for chunk in base64_encode(data).as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap());
+        out.push('\n');
     }
-    result
+    out.push_str(&format!("-----END {label}-----"));
+    out
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < data.len() {
+        let b0 = data[i];
+        let b1 = if i + 1 < data.len() { data[i + 1] } else { 0 };
+        let b2 = if i + 2 < data.len() { data[i + 2] } else { 0 };
+
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < data.len() {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < data.len() {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
 }
 
 struct ModuleMeasurement {
@@ -1244,7 +1161,12 @@ fn collect_module_hashes(
         };
 
         let candidates = tauri::async_runtime::block_on(matching.candidates_for_path(&path))?
-            .ok_or_else(|| eyre!("module hash matcher returned no candidates for {}", path.display()))
+            .ok_or_else(|| {
+                eyre!(
+                    "module hash matcher returned no candidates for {}",
+                    path.display()
+                )
+            })
             .wrap_err_with(|| format!("{}", path.display()))?;
         insert_module_hashes(&mut module_hashes, module_name, candidates);
     }
@@ -1732,7 +1654,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn test_module_hash_cache_round_trip() {
         let cache_home =
             std::env::temp_dir().join(format!("secureboot-toolbox-cache-{}", std::process::id()));
@@ -1747,12 +1669,8 @@ mod tests {
         let raw_digest = compute_hash(b"compressed-bytes", algo).unwrap();
         let decompressed_digest = vec![0x7au8; 32];
 
-        let matching = tauri::async_runtime::block_on(ModuleHashMatching::open(
-            release,
-            algo,
-            None,
-        ))
-        .unwrap();
+        let matching =
+            tauri::async_runtime::block_on(ModuleHashMatching::open(release, algo, None)).unwrap();
 
         tauri::async_runtime::block_on(matching.cache.store(
             release,

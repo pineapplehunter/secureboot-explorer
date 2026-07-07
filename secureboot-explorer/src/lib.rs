@@ -1,6 +1,7 @@
 use color_eyre::{Result, eyre::Context};
 use serde::{Deserialize, Serialize};
 use tracing_subscriber::EnvFilter;
+use secureboot_explorer_daemon as daemon;
 mod commands;
 
 pub use commands::*;
@@ -73,7 +74,7 @@ pub fn run() -> Result<()> {
         .with_thread_names(true)
         .init();
 
-    tauri::Builder::default()
+    let run_result = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             commands::load_uefi_log,
             commands::load_ima_log,
@@ -84,8 +85,14 @@ pub fn run() -> Result<()> {
             commands::verify_tpm_quote,
             commands::read_ek_cert,
         ])
-        .run(tauri::generate_context!())
-        .wrap_err("error while running tauri application")?;
+        .run(tauri::generate_context!());
+
+    let stop_result = daemon::stop_daemon();
+    if let Err(err) = stop_result {
+        tracing::warn!(error = ?err, "failed to stop daemon on app exit");
+    }
+
+    run_result.wrap_err("error while running tauri application")?;
 
     Ok(())
 }
